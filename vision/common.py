@@ -130,23 +130,93 @@ def log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True, file=os.sys.stderr)
 
 
-def normalize_label(raw: str) -> str:
-    """Map a CSV label to one of the ten canonical English short codes."""
+def normalize_label(raw: str, classes: list[str] | None = None) -> str:
+    """Map a CSV label to a canonical class code.
+
+    With ``classes=None`` this keeps the original ten-class tomato behaviour
+    (including alias normalization). With an explicit ``classes`` list, any
+    canonical code matches directly and the tomato aliases are only applied
+    when their target code exists in ``classes``.
+    """
     if not isinstance(raw, str):
         raise ValueError(f"无效标签: {raw!r}")
+    class_list = CLASSES if classes is None else list(classes)
+    class_to_idx = CLASS_TO_IDX if classes is None else {name: i for i, name in enumerate(class_list)}
     text = raw.strip()
-    if text in CLASS_TO_IDX:
+    if text in class_to_idx:
         return text
     key = re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
-    if key in CLASS_TO_IDX:
+    if key in class_to_idx:
         return key
-    if key in _LABEL_ALIASES:
+    if classes is not None:
+        key_map: dict[str, str] = {}
+        for name in class_list:
+            norm = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+            if norm and norm not in key_map:
+                key_map[norm] = name
+        if key in key_map:
+            return key_map[key]
+    if key in _LABEL_ALIASES and _LABEL_ALIASES[key] in class_to_idx:
         return _LABEL_ALIASES[key]
     # Strip a leading "tomato_" or trailing "_tomato" and retry.
     for prefix in ("tomato_",):
-        if key.startswith(prefix) and key[len(prefix):] in CLASS_TO_IDX:
+        if key.startswith(prefix) and key[len(prefix):] in class_to_idx:
             return key[len(prefix):]
-    raise ValueError(f"未知标签 {raw!r}；应为 {', '.join(CLASSES)} 之一")
+    raise ValueError(f"未知标签 {raw!r}；应为 {', '.join(class_list)} 之一")
+
+
+def load_classes_json(path: Path) -> tuple[list[str], dict[str, str]]:
+    """Load dynamic class codes (and optional Chinese names) from a JSON file.
+
+    Accepts either ``{"classes": [{"code": "...", "zh": "..."}]}`` or a plain
+    ``["code1", ...]`` array. Returns ``(classes, labels_zh)`` where every code
+    has an entry in ``labels_zh`` (falling back to LABELS_ZH or the code itself).
+    """
+    import json
+
+    if not isinstance(path, Path):
+        path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"找不到类别定义文件 {path}")
+    with open(path, "r", encoding="utf-8-sig") as fh:
+        data = json.load(fh)
+    if isinstance(data, dict):
+        raw_items = data.get("classes")
+        if not isinstance(raw_items, list):
+            raise ValueError(f"{path}: 缺少 classes 列表")
+    elif isinstance(data, list):
+        raw_items = data
+    else:
+        raise ValueError(f"{path}: 顶层必须是对象或数组")
+    classes: list[str] = []
+    labels_zh: dict[str, str] = {}
+    seen: set[str] = set()
+    for i, item in enumerate(raw_items):
+        zh: str | None = None
+        if isinstance(item, str):
+            code = item.strip()
+        elif isinstance(item, dict):
+            raw_code = item.get("code")
+            if not isinstance(raw_code, str):
+                raise ValueError(f"{path}: 第 {i} 项缺少字符串 code")
+            code = raw_code.strip()
+            raw_zh = item.get("zh")
+            if raw_zh is not None:
+                if not isinstance(raw_zh, str):
+                    raise ValueError(f"{path}: 第 {i} 项 zh 必须是字符串")
+                zh = raw_zh.strip()
+        else:
+            raise ValueError(f"{path}: 第 {i} 项格式不支持（应为字符串或 {{code, zh}} 对象）")
+        if not code:
+            raise ValueError(f"{path}: 第 {i} 项 code 为空")
+        if code in seen:
+            raise ValueError(f"{path}: 重复的类别 code {code!r}")
+        seen.add(code)
+        classes.append(code)
+        labels_zh[code] = zh if zh else LABELS_ZH.get(code, code)
+    if not classes:
+        raise ValueError(f"{path}: classes 不能为空")
+    return classes, labels_zh
 
 
 def rel_to_root(path: Path) -> str:
@@ -577,7 +647,7 @@ def assess_quality(image: Image.Image) -> dict:
     leaf_ratio = float(leaf_mask.mean())
     out_of_scope = leaf_ratio < LEAF_COLOR_MIN_RATIO
     if out_of_scope:
-        issues.append("未检测到明显的植物叶片区域，可能超出番茄叶片识别范围")
+        issues.append("未检测到明显的植物叶片区域，可能超出叶片识别范围")
 
     passed = len(issues) == 0
     reason = "图像质量合格，可用于识别" if passed else "；".join(issues)
@@ -715,7 +785,12 @@ def atomic_torch_save(obj, path: Path) -> None:
     os.replace(tmp, path)
 
 
-def read_csv_rows(csv_path: Path, required: tuple[str, ...], label_col: str = "label") -> list[dict]:
+def read_csv_rows(
+    csv_path: Path,
+    required: tuple[str, ...],
+    label_col: str = "label",
+    classes: list[str] | None = None,
+) -> list[dict]:
     """Read a CSV with a header; returns normalized rows with path/label/split."""
     with open(csv_path, "r", encoding="utf-8-sig", newline="") as fh:
         reader = csv.DictReader(fh)
@@ -732,7 +807,7 @@ def read_csv_rows(csv_path: Path, required: tuple[str, ...], label_col: str = "l
             if not rel:
                 continue
             try:
-                label = normalize_label(row.get(label_col, ""))
+                label = normalize_label(row.get(label_col, ""), classes=classes)
             except ValueError as exc:
                 raise ValueError(f"{csv_path} 第 {lineno} 行: {exc}") from exc
             item = {"path": rel.replace("\\", "/"), "label": label, "lineno": lineno}

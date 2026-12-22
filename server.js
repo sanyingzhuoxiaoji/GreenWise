@@ -1,9 +1,10 @@
-import {mkdirSync} from 'node:fs';
+import {mkdirSync,readdirSync,statSync,unlinkSync} from 'node:fs';
+import {join} from 'node:path';
 import {ChatError} from './chat.js';
 import {readKey,saveKey} from './keys.js';
 import {openMemory} from './memory.js';
 import {runAgent} from './agent.js';
-import {imageFile,visionReady} from './vision.js';
+import {imageFile,visionReady,visionMeta} from './vision.js';
 import {calendar,journal,report} from './exports.js';
 
 process.chdir(import.meta.dir);
@@ -13,12 +14,34 @@ const folder=testing?'eval-output':'.local';
 mkdirSync(folder,{recursive:true});
 const store=openMemory(`${folder}/plants.sqlite`);
 const audit=journal(`${folder}/events.sqlite`);
+function cleanupImages(){
+  try{
+    const dir=join(import.meta.dir,'artifacts','images');
+    const keep=new Set();
+    for(const plant of store.list()){
+      for(const visit of store.report(plant.id).visits||[]){
+        for(const url of [visit.photo,visit.heatmap]){
+          const m=typeof url==='string'?url.match(/^\/images\/([\w-]+\.jpe?g)$/i):null;
+          if(m)keep.add(m[1]);
+        }
+      }
+    }
+    const now=Date.now();
+    for(const name of readdirSync(dir)){
+      if(keep.has(name))continue;
+      const file=join(dir,name);
+      try{if(now-statSync(file).mtimeMs>7*86400000)unlinkSync(file)}catch{}
+    }
+  }catch{}
+}
+cleanupImages();
+setInterval(cleanupImages,6*3600000);
 const models=[
   {provider:'tongji',id:'DeepSeek-V4.1-Flash',url:'https://agi.tongji.edu.cn/v1/chat/completions',thinking:['auto','off','low','high','max']},
   {provider:'zhipu-coding',id:'glm-5.4',url:'https://open.bigmodel.cn/api/coding/paas/v4/chat/completions',thinking:['auto','low','high','max']}
 ];
 const send=(ws,type,fields={})=>{if(ws.readyState===1)ws.send(JSON.stringify({type,...fields}))};
-function library(ws){send(ws,'library',{plants:store.list(),due:store.due(),vision:visionReady()})}
+function library(ws){send(ws,'library',{plants:store.list(),due:store.due(),vision:visionReady(),visionInfo:visionMeta()})}
 function settings(ws){
   send(ws,'ready',{models:models.map(({provider,id,thinking},i)=>({
     provider,id,thinking,vision:true,current:i===ws.data.index,
@@ -44,8 +67,9 @@ async function respond(ws,input,key,plantId){
   state.active=new AbortController();
   const signal=AbortSignal.any([state.active.signal,AbortSignal.timeout(180000)]);
   const start=performance.now();
+  const crop=typeof input.crop==='string'?input.crop.trim().toLowerCase():'';
   const ctx={store,model,plantId,key,group,signal,session:state.session,task:crypto.randomUUID(),
-    level:state.levels[state.index],memory:state.histories.get(id),journal:audit,retries:0,
+    crop,level:state.levels[state.index],memory:state.histories.get(id),journal:audit,retries:0,
     send:(type,fields)=>send(ws,type,fields),library:()=>library(ws),confirm:(label,args)=>confirm(ws,signal,label,args)};
   let status='completed',error;
   try{
@@ -88,6 +112,8 @@ function receive(ws,raw){
     return send(ws,'error',{text:'请输入 1 至 2000 字的养护问题。'});
   if(m.image&&(typeof m.image!=='string'||m.image.length>950000||!/^data:image\/jpeg;base64,[a-zA-Z0-9+/]+=*$/.test(m.image)))
     return send(ws,'error',{text:'图片格式不正确，请重新上传。'});
+  if(m.crop!==undefined&&(typeof m.crop!=='string'||m.crop.length>30||(m.crop.trim()&&!/^[a-z][a-z0-9_]*$/.test(m.crop.trim().toLowerCase()))))
+    return send(ws,'error',{text:'作物参数不正确，请重新选择。'});
   const plantId=m.plantId??null;
   if(plantId!==null&&(!Number.isSafeInteger(plantId)||!store.list().some(x=>x.id===plantId)))
     return send(ws,'error',{text:'档案不存在，请重新选择。'});

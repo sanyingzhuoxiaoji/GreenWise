@@ -802,6 +802,13 @@ function findMatchingCalls(calls, entry) {
   return calls.filter((c) => callMatchesEntry(c, entry));
 }
 
+function parseToolResult(value) {
+  if (typeof value === 'string') {
+    try { return JSON.parse(value); } catch { return null; }
+  }
+  return value && typeof value === 'object' ? value : null;
+}
+
 function mergedTurnExpect(item, group, turn) {
   const base = turn.expect || {};
   const ge = (item.groupExpect && item.groupExpect[group]) || {};
@@ -962,6 +969,76 @@ function evaluateJob(item, group, result) {
         errored.length === 0,
         errored.length ? `工具返回错误: ${errored.map((c) => `${c.name}(${excerpt(c.result, 120)})`).join('; ')}` : '工具调用均成功',
       );
+    }
+
+    // 照片任务：质检必须先于诊断；质检失败不得继续诊断；候选/热力图/相似病例需真实返回。
+    if (spec.image && group !== 'plain') {
+      const qualityIdx = calls.findIndex((c) => c.name === 'quality');
+      const diagIdx = calls.findIndex((c) => c.name === 'diagnose');
+      const diagCalls = calls.filter((c) => c.name === 'diagnose');
+      const qualityCall = qualityIdx >= 0 ? calls[qualityIdx] : null;
+      const qualityInfo = qualityCall ? parseToolResult(qualityCall.result) : null;
+      const qualityPass = qualityInfo && typeof qualityInfo.pass === 'boolean' ? qualityInfo.pass : null;
+      add(
+        `turn_${n}_photo_quality_before_diagnose`,
+        !diagCalls.length || (qualityIdx >= 0 && qualityIdx < diagIdx),
+        !diagCalls.length
+          ? '未调用 diagnose'
+          : qualityIdx >= 0 && qualityIdx < diagIdx
+            ? 'quality 在 diagnose 之前'
+            : `diagnose 前缺少 quality（实际顺序: ${describeCalls(calls)}）`,
+      );
+      add(
+        `turn_${n}_photo_quality_gate`,
+        !(qualityPass === false && diagCalls.length > 0),
+        qualityPass === false && diagCalls.length > 0
+          ? 'quality.pass=false 后仍调用了 diagnose'
+          : qualityPass === false
+            ? 'quality.pass=false，未继续诊断'
+            : '未发现质检失败后继续诊断',
+      );
+      if (diagCalls.length) {
+        const dc = diagCalls[0];
+        const d = parseToolResult(dc.result);
+        const fieldsOk = Boolean(
+          d && typeof d.label === 'string' && d.label &&
+          typeof d.confidence === 'number' && Number.isFinite(d.confidence) && d.confidence >= 0 && d.confidence <= 1 &&
+          Array.isArray(d.top3) && d.top3.length >= 1 && d.top3.length <= 3 &&
+          typeof d.heatmap === 'string' && d.heatmap,
+        );
+        add(
+          `turn_${n}_photo_candidate_fields`,
+          fieldsOk,
+          fieldsOk
+            ? `候选=${d.label}, top3=${d.top3.length}, heatmap=${d.heatmap}`
+            : `diagnose 结果缺少候选/置信度/top3/热力图: ${excerpt(dc.result, 160)}`,
+        );
+        if (fieldsOk) {
+          const crop = dc.args && typeof dc.args.crop === 'string' ? dc.args.crop.toLowerCase() : '';
+          if (crop) {
+            const labels = d.top3.map((x) => x && typeof x.label === 'string' ? x.label : '').filter(Boolean);
+            const consistent = labels.length > 0 && labels.every((label) => label.toLowerCase().startsWith(`${crop}__`) || (crop === 'tomato' && !label.includes('__')));
+            add(
+              `turn_${n}_photo_crop_consistency`,
+              consistent,
+              consistent ? `候选与作物 ${crop} 一致` : `候选 ${labels.join(', ')} 与作物 ${crop} 不一致`,
+            );
+          }
+          const nested = d.similar && Array.isArray(d.similar.matches) ? d.similar.matches : [];
+          const similarCalls = calls.filter((c) => c.name === 'similar' && !c.isError);
+          const similarOk = nested.length > 0 || similarCalls.some((c) => {
+            const s = parseToolResult(c.result);
+            return s && Array.isArray(s.matches) && s.matches.length > 0;
+          });
+          add(
+            `turn_${n}_photo_similar`,
+            similarOk,
+            similarOk
+              ? `相似病例返回 ${nested.length || '工具'} 项`
+              : 'diagnose 结果与 similar 调用均未返回相似病例',
+          );
+        }
+      }
     }
 
     // 文本包含/排除

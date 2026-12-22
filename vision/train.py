@@ -56,11 +56,13 @@ from vision.common import (  # noqa: E402
     expected_calibration_error,
     fit_temperature,
     forward_features,
+    load_classes_json,
     load_image_rgb,
     log,
     nll_np,
     normalize_label,
     read_csv_rows,
+    rel_to_root,
     reliability_bins,
     resolve_project_path,
     softmax_np,
@@ -182,32 +184,41 @@ class CsvImageDataset(Dataset):
         return self.transform(image), item["label_idx"]
 
 
-def _make_item(rel_path: str, label: str, split: str, lineno: int, source: Path) -> dict:
+def _make_item(
+    rel_path: str,
+    label: str,
+    split: str,
+    lineno: int,
+    source: Path,
+    class_to_idx: dict[str, int] | None = None,
+) -> dict:
     try:
         abs_path = resolve_project_path(rel_path, must_exist=True, resolve_symlinks=False)
     except ValueError as exc:
         raise ValueError(f"{source} 第 {lineno} 行 ({rel_path}): {exc}") from exc
+    idx_map = CLASS_TO_IDX if class_to_idx is None else class_to_idx
     return {
         "abs_path": abs_path,
         "rel_path": abs_path.relative_to(ROOT).as_posix(),
         "label": label,
-        "label_idx": CLASS_TO_IDX.get(label, -1),
+        "label_idx": idx_map.get(label, -1),
         "split": split,
         "lineno": lineno,
     }
 
 
-def load_split_items(csv_path: Path) -> tuple[list[dict], list[dict], list[dict]]:
+def load_split_items(csv_path: Path, classes: list[str] | None = None) -> tuple[list[dict], list[dict], list[dict]]:
     if not csv_path.is_file():
         raise FileNotFoundError(f"找不到数据清单 {csv_path}（需要列 path,label,split）")
-    rows = read_csv_rows(csv_path, ("path", "label", "split"))
+    rows = read_csv_rows(csv_path, ("path", "label", "split"), classes=classes)
+    class_to_idx = CLASS_TO_IDX if classes is None else {name: i for i, name in enumerate(classes)}
     splits: dict[str, list[dict]] = {"train": [], "val": [], "test": []}
     seen: set[tuple[str, str]] = set()
     for row in rows:
         split = row.get("split", "")
         if split not in splits:
             raise ValueError(f"{csv_path} 第 {row['lineno']} 行: split 必须是 train/val/test，得到 {split!r}")
-        item = _make_item(row["path"], row["label"], split, row["lineno"], csv_path)
+        item = _make_item(row["path"], row["label"], split, row["lineno"], csv_path, class_to_idx)
         key = (item["rel_path"], split)
         if key in seen:
             continue
@@ -216,8 +227,9 @@ def load_split_items(csv_path: Path) -> tuple[list[dict], list[dict], list[dict]
     return splits["train"], splits["val"], splits["test"]
 
 
-def load_external_items(csv_path: Path) -> list[dict]:
+def load_external_items(csv_path: Path, classes: list[str] | None = None) -> list[dict]:
     """Read an independent external test CSV with path[,label] columns."""
+    class_to_idx = CLASS_TO_IDX if classes is None else {name: i for i, name in enumerate(classes)}
     if not csv_path.is_file():
         return []
     with open(csv_path, "r", encoding="utf-8-sig", newline="") as fh:
@@ -237,15 +249,15 @@ def load_external_items(csv_path: Path) -> list[dict]:
                 continue
             label_raw = (row.get("label") or "").strip() if has_label else ""
             try:
-                label = normalize_label(label_raw) if label_raw else None
+                label = normalize_label(label_raw, classes=classes) if label_raw else None
             except ValueError as exc:
                 raise ValueError(f"{csv_path} 第 {lineno} 行: {exc}") from exc
-            item = _make_item(rel, label or "", "external", lineno, csv_path)
+            item = _make_item(rel, label or "", "external", lineno, csv_path, class_to_idx)
             if item["rel_path"] in seen:
                 continue
             seen.add(item["rel_path"])
             item["label"] = label
-            item["label_idx"] = CLASS_TO_IDX[label] if label is not None else -1
+            item["label_idx"] = class_to_idx[label] if label is not None else -1
             items.append(item)
     return items
 
@@ -280,12 +292,12 @@ def _worker_init(worker_id: int) -> None:
     random.seed(seed)
 
 
-def make_loader(items: list[dict], transform, batch_size: int, shuffle: bool, workers: int, pin_memory: bool, persistent: bool = False):
+def make_loader(items: list[dict], transform, batch_size: int, shuffle: bool, workers: int, pin_memory: bool, persistent: bool = False, seed: int = SEED):
     dataset = CsvImageDataset(items, transform)
     generator = None
     if shuffle:
         generator = torch.Generator()
-        generator.manual_seed(SEED)
+        generator.manual_seed(seed)
     kwargs = dict(
         batch_size=batch_size,
         shuffle=shuffle,
@@ -318,7 +330,15 @@ def _autocast(device, enabled: bool):
     return torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=enabled)
 
 
-def evaluate(model, loader, criterion, device, amp_enabled: bool, thermal: ThermalGuard | None = None) -> dict:
+def evaluate(
+    model,
+    loader,
+    criterion,
+    device,
+    amp_enabled: bool,
+    thermal: ThermalGuard | None = None,
+    num_classes: int | None = None,
+) -> dict:
     model.eval()
     total_loss = 0.0
     total = 0
@@ -344,7 +364,8 @@ def evaluate(model, loader, criterion, device, amp_enabled: bool, thermal: Therm
         logits_np = torch.cat(logits_list, dim=0).numpy()
         labels_np = torch.cat(labels_list, dim=0).numpy()
     else:
-        logits_np = np.zeros((0, len(CLASSES)), dtype=np.float32)
+        n_classes = len(CLASSES) if num_classes is None else int(num_classes)
+        logits_np = np.zeros((0, n_classes), dtype=np.float32)
         labels_np = np.zeros((0,), dtype=np.int64)
     return {
         "logits": logits_np,
@@ -367,6 +388,35 @@ def metrics_from_logits(logits: np.ndarray, labels: np.ndarray, temperature: flo
     return metrics, probs, preds
 
 
+def capture_rng_state() -> dict:
+    state = {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch": torch.get_rng_state(),
+    }
+    if torch.cuda.is_available():
+        state["cuda"] = torch.cuda.get_rng_state_all()
+    return state
+
+
+def restore_rng_state(state: dict | None) -> None:
+    if not isinstance(state, dict):
+        return
+    try:
+        if "python" in state:
+            random.setstate(state["python"])
+        if "numpy" in state:
+            np.random.set_state(state["numpy"])
+        if "torch" in state:
+            torch_state = state["torch"]
+            torch.set_rng_state(torch_state.cpu() if hasattr(torch_state, "cpu") else torch_state)
+        if "cuda" in state and torch.cuda.is_available():
+            cuda_states = [s.cpu() if hasattr(s, "cpu") else s for s in state["cuda"]]
+            torch.cuda.set_rng_state_all(cuda_states)
+    except Exception as exc:
+        log(f"[续训] 恢复随机状态失败，使用当前随机状态: {exc}")
+
+
 def save_last_state(
     path: Path,
     model,
@@ -380,29 +430,41 @@ def save_last_state(
     finished: bool,
     stop_reason: str | None,
     seed: int,
+    classes: list[str] | None = None,
+    scaler=None,
+    training_complete: bool | None = None,
 ) -> None:
     payload = {
         "epoch": int(completed_epochs),
         "model": model.state_dict(),
         "optimizer": optimizer.state_dict(),
         "scheduler": scheduler.state_dict(),
+        "scaler": scaler.state_dict() if scaler is not None else None,
+        "rng_state": capture_rng_state(),
         "best_f1": float(best_f1),
         "best_epoch": int(best_epoch),
         "epochs_no_improve": int(epochs_no_improve),
         "history": history,
         "finished": bool(finished),
+        "training_complete": bool(finished if training_complete is None else training_complete),
         "stop_reason": stop_reason,
-        "classes": CLASSES,
+        "classes": list(CLASSES if classes is None else classes),
         "img_size": IMG_SIZE,
         "seed": int(seed),
     }
     atomic_torch_save(payload, path)
 
 
-def save_best_checkpoint(path: Path, model, val_metrics: dict, epoch: int) -> None:
+def save_best_checkpoint(
+    path: Path,
+    model,
+    val_metrics: dict,
+    epoch: int,
+    classes: list[str] | None = None,
+) -> None:
     payload = {
         "arch": "resnet18",
-        "classes": CLASSES,
+        "classes": list(CLASSES if classes is None else classes),
         "img_size": IMG_SIZE,
         "normalize": {"mean": list(IMAGENET_MEAN), "std": list(IMAGENET_STD)},
         "state_dict": model.state_dict(),
@@ -522,7 +584,9 @@ def build_case_library(
     thermal: ThermalGuard,
     case_npz: Path,
     case_json: Path,
+    classes: list[str] | None = None,
 ) -> int:
+    class_list = list(CLASSES if classes is None else classes)
     model.eval()
     loader = make_loader(items, eval_transform(), max(32, batch_size), shuffle=False, workers=workers, pin_memory=amp_enabled, persistent=False)
     chunks: list[np.ndarray] = []
@@ -553,7 +617,7 @@ def build_case_library(
         case_json,
         {
             "count": len(items),
-            "classes": CLASSES,
+            "classes": class_list,
             "splits": sorted({it["split"] for it in items}),
             "embedding_dim": int(emb.shape[1]) if emb.ndim == 2 else 0,
             "normalized": True,
@@ -574,16 +638,17 @@ def build_ood_reference(
     batch_size: int,
     thermal: ThermalGuard,
     out_npz: Path,
+    seed: int = SEED,
 ) -> dict:
-    """Build a tomato-likeness reference bank with the ImageNet backbone.
+    """Build a general leaf-likeness reference bank with the ImageNet backbone.
 
     The worker compares a query's ImageNet embedding against this bank to reject
     cats/dogs/objects/other plants that pass the colour and blur heuristics.
     """
-    log("[范围外检测] 构建 ImageNet 番茄参考特征库")
+    log("[范围外检测] 构建 ImageNet 通用叶片参考特征库")
     backbone = build_imagenet_backbone(device)
     backbone.eval()
-    rng = np.random.RandomState(SEED)
+    rng = np.random.RandomState(seed)
 
     def sample(items: list[dict], per_class: int) -> list[dict]:
         by_class: dict[str, list[dict]] = {}
@@ -642,7 +707,7 @@ def build_ood_reference(
     }
     log(
         f"[范围外检测] 参考库 {len(ref_items)} 张，阈值={threshold:.3f}，"
-        f"验证集番茄相似度 p01={info['val_p01_similarity']} min={info['val_min_similarity']}"
+        f"验证集叶片相似度 p01={info['val_p01_similarity']} min={info['val_min_similarity']}"
     )
     return info
 
@@ -672,13 +737,18 @@ def finalize(
     device,
     amp_enabled: bool,
     thermal: ThermalGuard,
+    classes: list[str] | None = None,
+    labels_zh: dict[str, str] | None = None,
 ) -> None:
+    class_list = list(CLASSES if classes is None else classes)
+    zh_map = dict(LABELS_ZH if labels_zh is None else labels_zh)
+    artifacts_rel = rel_to_root(artifacts_dir)
     log("[收尾] 加载最佳权重并做验证集校准")
     best_ckpt = torch.load(best_path, map_location=device, weights_only=False)
     model.load_state_dict(best_ckpt["state_dict"])
     model.eval()
 
-    val_out = evaluate(model, val_loader, criterion, device, amp_enabled, thermal)
+    val_out = evaluate(model, val_loader, criterion, device, amp_enabled, thermal, num_classes=len(class_list))
     val_logits, val_labels = val_out["logits"], val_out["labels"]
     if len(val_labels) == 0:
         raise RuntimeError("验证集为空，无法校准阈值")
@@ -687,7 +757,7 @@ def finalize(
     val_probs = softmax_np(val_logits, temperature)
     ece_before = expected_calibration_error(softmax_np(val_logits, 1.0), val_labels)
     ece_after = expected_calibration_error(val_probs, val_labels)
-    val_metrics, _val_probs, _val_preds = metrics_from_logits(val_logits, val_labels, temperature, CLASSES)
+    val_metrics, _val_probs, _val_preds = metrics_from_logits(val_logits, val_labels, temperature, class_list)
     val_metrics["loss"] = round(val_out["loss"], 4)
     calibration = {
         "method": "temperature scaling (validation NLL) + validation confidence threshold",
@@ -712,14 +782,14 @@ def finalize(
 
     # Test split evaluation
     test_metrics = None
-    test_logits = np.zeros((0, len(CLASSES)), dtype=np.float32)
+    test_logits = np.zeros((0, len(class_list)), dtype=np.float32)
     test_labels = np.zeros((0,), dtype=np.int64)
     if test_items:
         thermal.check()
         test_loader = make_loader(test_items, eval_transform(), args.batch_size, shuffle=False, workers=args.workers, pin_memory=amp_enabled)
-        test_out = evaluate(model, test_loader, criterion, device, amp_enabled, thermal)
+        test_out = evaluate(model, test_loader, criterion, device, amp_enabled, thermal, num_classes=len(class_list))
         test_logits, test_labels = test_out["logits"], test_out["labels"]
-        test_metrics, _tp, _tpred = metrics_from_logits(test_logits, test_labels, temperature, CLASSES)
+        test_metrics, _tp, _tpred = metrics_from_logits(test_logits, test_labels, temperature, class_list)
         test_metrics["loss"] = round(test_out["loss"], 4)
         log(f"[测试集] acc={test_metrics['accuracy']:.4f}, macro_f1={test_metrics['macro_f1']:.4f}, n={test_metrics['n_samples']}")
     else:
@@ -729,7 +799,7 @@ def finalize(
     # started, so retry loading it now if it was empty at launch.
     if not external_items:
         try:
-            external_items = load_external_items(Path(args.external))
+            external_items = load_external_items(Path(args.external), classes=class_list)
         except Exception as exc:
             log(f"[外部测试] 重新读取 {args.external} 失败: {exc}")
             external_items = []
@@ -737,15 +807,15 @@ def finalize(
             log(f"[外部测试] 收尾时加载到外部测试集，共 {len(external_items)} 张")
     external_metrics = None
     external_labeled = [it for it in external_items if it.get("label") is not None]
-    external_logits = np.zeros((0, len(CLASSES)), dtype=np.float32)
+    external_logits = np.zeros((0, len(class_list)), dtype=np.float32)
     if external_items:
         thermal.check()
         ext_loader = make_loader(external_items, eval_transform(), args.batch_size, shuffle=False, workers=args.workers, pin_memory=amp_enabled)
-        ext_out = evaluate(model, ext_loader, criterion, device, amp_enabled, thermal)
+        ext_out = evaluate(model, ext_loader, criterion, device, amp_enabled, thermal, num_classes=len(class_list))
         external_logits = ext_out["logits"]
         if len(external_labeled) == len(external_items) and external_items:
             ext_labels = ext_out["labels"]
-            external_metrics, _ep, _epred = metrics_from_logits(external_logits, ext_labels, temperature, CLASSES)
+            external_metrics, _ep, _epred = metrics_from_logits(external_logits, ext_labels, temperature, class_list)
             external_metrics["loss"] = round(ext_out["loss"], 4)
             log(f"[外部测试] acc={external_metrics['accuracy']:.4f}, macro_f1={external_metrics['macro_f1']:.4f}, n={external_metrics['n_samples']}")
         else:
@@ -754,48 +824,60 @@ def finalize(
         log("[外部测试] 未找到 data/external.csv，跳过外部测试")
 
     # Case library from train+val (keeps test/external out of retrieval references)
-    log(f"[病例库] 从 train+val 提取特征，共 {len(case_items)} 张")
-    case_count = build_case_library(
-        model,
-        case_items,
-        device,
-        amp_enabled,
-        args.workers,
-        args.batch_size,
-        thermal,
-        artifacts_dir / "case_library.npz",
-        artifacts_dir / "cases.json",
-    )
+    case_count: int | None = None
+    if args.no_case_library:
+        log("[病例库] 已通过 --no-case-library 跳过特征提取")
+    else:
+        log(f"[病例库] 从 train+val 提取特征，共 {len(case_items)} 张")
+        case_count = build_case_library(
+            model,
+            case_items,
+            device,
+            amp_enabled,
+            args.workers,
+            args.batch_size,
+            thermal,
+            artifacts_dir / "case_library.npz",
+            artifacts_dir / "cases.json",
+            classes=class_list,
+        )
 
     # Out-of-scope reference bank (ImageNet embeddings of tomato leaves)
-    ood_info = build_ood_reference(
-        train_items=train_items,
-        val_items=list(val_loader.dataset.items),
-        device=device,
-        amp_enabled=amp_enabled,
-        workers=args.workers,
-        batch_size=args.batch_size,
-        thermal=thermal,
-        out_npz=artifacts_dir / "ood_reference.npz",
-    )
-    calibration["ood_similarity_threshold"] = ood_info["threshold"]
-    calibration["ood_reference_count"] = ood_info["count"]
-    calibration["ood_val_p01_similarity"] = ood_info["val_p01_similarity"]
-    calibration["ood_val_min_similarity"] = ood_info["val_min_similarity"]
+    ood_info = None
+    if args.no_ood:
+        log("[范围外检测] 已通过 --no-ood 跳过通用叶片参考库构建")
+    else:
+        ood_info = build_ood_reference(
+            train_items=train_items,
+            val_items=list(val_loader.dataset.items),
+            device=device,
+            amp_enabled=amp_enabled,
+            workers=args.workers,
+            batch_size=args.batch_size,
+            thermal=thermal,
+            out_npz=artifacts_dir / "ood_reference.npz",
+            seed=args.seed,
+        )
+    ood_threshold = float(ood_info["threshold"]) if ood_info is not None else None
+    calibration["ood_similarity_threshold"] = ood_threshold
+    calibration["ood_reference_count"] = ood_info["count"] if ood_info is not None else None
+    calibration["ood_val_p01_similarity"] = ood_info["val_p01_similarity"] if ood_info is not None else None
+    calibration["ood_val_min_similarity"] = ood_info["val_min_similarity"] if ood_info is not None else None
 
     # Update best checkpoint with calibration + metadata
     best_ckpt.update(
         {
             "state_dict": model.state_dict(),
+            "classes": class_list,
             "temperature": float(temperature),
             "confidence_threshold": float(cal["confidence_threshold"]),
-            "ood_similarity_threshold": float(ood_info["threshold"]),
+            "ood_similarity_threshold": ood_threshold,
             "calibration": {
                 "temperature": float(temperature),
                 "confidence_threshold": float(cal["confidence_threshold"]),
                 "ece_before": calibration["ece_before"],
                 "ece_after": calibration["ece_after"],
-                "ood_similarity_threshold": float(ood_info["threshold"]),
+                "ood_similarity_threshold": ood_threshold,
             },
             "best_epoch": int(best_epoch),
             "val_accuracy": val_metrics["accuracy"],
@@ -810,11 +892,11 @@ def finalize(
     # Plots
     cm_source = test_metrics if test_metrics is not None else val_metrics
     cm_title = "Confusion Matrix (Test)" if test_metrics is not None else "Confusion Matrix (Validation)"
-    plot_confusion_matrix(cm_source["confusion_matrix"], CLASSES, artifacts_dir / "confusion_matrix.png", cm_title)
+    plot_confusion_matrix(cm_source["confusion_matrix"], class_list, artifacts_dir / "confusion_matrix.png", cm_title)
     if test_metrics is not None:
-        plot_confusion_matrix(val_metrics["confusion_matrix"], CLASSES, artifacts_dir / "confusion_matrix_val.png", "Confusion Matrix (Validation)")
+        plot_confusion_matrix(val_metrics["confusion_matrix"], class_list, artifacts_dir / "confusion_matrix_val.png", "Confusion Matrix (Validation)")
     if external_metrics is not None:
-        plot_confusion_matrix(external_metrics["confusion_matrix"], CLASSES, artifacts_dir / "confusion_matrix_external.png", "Confusion Matrix (External)")
+        plot_confusion_matrix(external_metrics["confusion_matrix"], class_list, artifacts_dir / "confusion_matrix_external.png", "Confusion Matrix (External)")
     plot_training_curves(history, artifacts_dir / "training_curve.png")
     plot_calibration(calibration["reliability_before"], calibration["reliability_after"], artifacts_dir / "calibration_curve.png")
 
@@ -826,20 +908,20 @@ def finalize(
         for split_name, m in (("val", val_metrics), ("test", test_metrics), ("external", external_metrics)):
             if not m:
                 continue
-            for label in CLASSES:
+            for label in class_list:
                 row = m["per_class"][label]
                 writer.writerow([split_name, label, row["precision"], row["recall"], row["f1"], row["support"]])
 
     # Prediction CSVs
     def write_predictions(filename: str, items: list[dict], logits: np.ndarray) -> None:
-        probs = softmax_np(logits, temperature) if len(items) else np.zeros((0, len(CLASSES)))
+        probs = softmax_np(logits, temperature) if len(items) else np.zeros((0, len(class_list)))
         preds = probs.argmax(axis=1) if len(items) else np.zeros((0,), dtype=np.int64)
         out_path = artifacts_dir / filename
         with open(out_path, "w", encoding="utf-8", newline="") as fh:
             writer = csv.writer(fh)
             writer.writerow(["path", "true_label", "pred_label", "confidence", "uncertain", "correct"])
             for i, item in enumerate(items):
-                pred_label = CLASSES[int(preds[i])]
+                pred_label = class_list[int(preds[i])]
                 conf = float(probs[i, int(preds[i])])
                 true_label = item.get("label") or ""
                 correct = "" if not true_label else str(pred_label == true_label).lower()
@@ -862,7 +944,7 @@ def finalize(
     # Label map
     atomic_write_json(
         artifacts_dir / "label_map.json",
-        {"classes": [{"index": i, "code": c, "zh": LABELS_ZH[c]} for i, c in enumerate(CLASSES)]},
+        {"classes": [{"index": i, "code": c, "zh": zh_map.get(c, c)} for i, c in enumerate(class_list)]},
     )
     atomic_write_json(artifacts_dir / "calibration.json", calibration)
 
@@ -894,15 +976,15 @@ def finalize(
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "seed": args.seed,
         "config": config,
-        "classes": CLASSES,
-        "class_weights": {c: round(float(class_weights[i]), 4) for i, c in enumerate(CLASSES)},
+        "classes": class_list,
+        "class_weights": {c: round(float(class_weights[i]), 4) for i, c in enumerate(class_list)},
         "data_counts": {
             "train": int(counts["train"]),
             "val": int(counts["val"]),
             "test": int(counts["test"]),
             "external": int(len(external_items)),
-            "case_library": int(case_count),
-            "ood_reference": int(ood_info["count"]),
+            "case_library": int(case_count) if case_count is not None else None,
+            "ood_reference": int(ood_info["count"]) if ood_info is not None else None,
         },
         "best_epoch": int(best_epoch),
         "best_val_macro_f1": round(float(best_f1), 4),
@@ -915,20 +997,20 @@ def finalize(
         "external": external_metrics,
         "calibration": {k: v for k, v in calibration.items() if not k.startswith("reliability_")},
         "artifacts": {
-            "best_weights": "artifacts/vision/best.pt",
-            "metrics": "artifacts/vision/metrics.json",
-            "confusion_matrix": "artifacts/vision/confusion_matrix.png",
-            "confusion_matrix_val": "artifacts/vision/confusion_matrix_val.png" if test_metrics is not None else None,
-            "per_class_f1": "artifacts/vision/per_class_f1.csv",
-            "training_curve": "artifacts/vision/training_curve.png",
-            "calibration": "artifacts/vision/calibration.json",
-            "calibration_curve": "artifacts/vision/calibration_curve.png",
-            "case_library": "artifacts/vision/case_library.npz",
-            "cases": "artifacts/vision/cases.json",
-            "ood_reference": "artifacts/vision/ood_reference.npz",
-            "label_map": "artifacts/vision/label_map.json",
-            "test_predictions": "artifacts/vision/test_predictions.csv" if test_items else None,
-            "external_predictions": "artifacts/vision/external_predictions.csv" if external_items else None,
+            "best_weights": f"{artifacts_rel}/best.pt",
+            "metrics": f"{artifacts_rel}/metrics.json",
+            "confusion_matrix": f"{artifacts_rel}/confusion_matrix.png",
+            "confusion_matrix_val": f"{artifacts_rel}/confusion_matrix_val.png" if test_metrics is not None else None,
+            "per_class_f1": f"{artifacts_rel}/per_class_f1.csv",
+            "training_curve": f"{artifacts_rel}/training_curve.png",
+            "calibration": f"{artifacts_rel}/calibration.json",
+            "calibration_curve": f"{artifacts_rel}/calibration_curve.png",
+            "case_library": f"{artifacts_rel}/case_library.npz" if case_count is not None else None,
+            "cases": f"{artifacts_rel}/cases.json" if case_count is not None else None,
+            "ood_reference": f"{artifacts_rel}/ood_reference.npz" if ood_info is not None else None,
+            "label_map": f"{artifacts_rel}/label_map.json",
+            "test_predictions": f"{artifacts_rel}/test_predictions.csv" if test_items else None,
+            "external_predictions": f"{artifacts_rel}/external_predictions.csv" if external_items else None,
         },
     }
     atomic_write_json(artifacts_dir / "metrics.json", metrics)
@@ -939,7 +1021,7 @@ def finalize(
 # CLI / main
 # ---------------------------------------------------------------------------
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description="GreenWise 番茄叶片病害 ResNet18 训练与评估")
+    parser = argparse.ArgumentParser(description="GreenWise 叶片病害 ResNet18 训练与评估")
     parser.add_argument("--data", default="data/split.csv", help="数据清单 CSV（相对项目根目录），列 path,label,split")
     parser.add_argument("--external", default="data/external.csv", help="可选外部测试 CSV（相对项目根目录），列 path,label")
     parser.add_argument("--artifacts", default="artifacts/vision", help="产物输出目录（相对项目根目录）")
@@ -955,6 +1037,13 @@ def parse_args(argv=None):
     parser.add_argument("--temp-interval", type=float, default=TEMPERATURE_INTERVAL_S, help="GPU 温度采样间隔秒（默认 1）")
     parser.add_argument("--no-temp-monitor", action="store_true", help="禁用 GPU 温度监控（仅建议 CPU 调试）")
     parser.add_argument("--fresh", action="store_true", help="忽略 last.pt，从头开始训练")
+    parser.add_argument(
+        "--classes-json",
+        default=None,
+        help="可选类别定义 JSON（相对项目根目录）；支持 {\"classes\":[{\"code\",\"zh\"}]} 或 [\"code\",...]；默认使用内置番茄 10 类",
+    )
+    parser.add_argument("--no-ood", action="store_true", help="跳过通用叶片 OOD 参考库构建（多作物训练）")
+    parser.add_argument("--no-case-library", action="store_true", help="跳过病例库特征提取")
     return parser.parse_args(argv)
 
 
@@ -975,6 +1064,12 @@ def pick_device(name: str):
 
 def main(argv=None) -> int:
     args = parse_args(argv)
+    if args.classes_json:
+        classes, labels_zh = load_classes_json(_resolve_cli_path(args.classes_json))
+        log(f"[类别] 从 {args.classes_json} 加载 {len(classes)} 个类别")
+    else:
+        classes = list(CLASSES)
+        labels_zh = dict(LABELS_ZH)
     artifacts_dir = _resolve_cli_path(args.artifacts)
     artifacts_dir.mkdir(parents=True, exist_ok=True)
     data_csv = _resolve_cli_path(args.data)
@@ -989,24 +1084,24 @@ def main(argv=None) -> int:
 
     # Data
     log(f"[数据] 读取 {data_csv} ...")
-    train_items, val_items, test_items = load_split_items(data_csv)
+    train_items, val_items, test_items = load_split_items(data_csv, classes=classes)
     if not train_items:
         raise ValueError("训练集为空，请检查 data/split.csv")
     train_present = {it["label"] for it in train_items}
-    missing_train = [c for c in CLASSES if c not in train_present]
+    missing_train = [c for c in classes if c not in train_present]
     if missing_train:
         raise ValueError(
             f"训练集缺少类别 {missing_train}（train 仅含 {sorted(train_present)}）；"
-            "请检查 data/split.csv 是否按 10 类正确划分"
+            f"请检查 {args.data} 是否按 {len(classes)} 类正确划分"
         )
     if not val_items:
         log("[数据] split=val 为空，按 15% 分层从训练集划出验证集")
         train_items, val_items = stratified_val_split(train_items, frac=0.15, seed=args.seed)
     for _name, _items in (("val", val_items), ("test", test_items)):
-        _missing = [c for c in CLASSES if c not in {it["label"] for it in _items}]
+        _missing = [c for c in classes if c not in {it["label"] for it in _items}]
         if _items and _missing:
             log(f"[数据] 警告: {_name} 缺少类别 {_missing}")
-    external_items = load_external_items(external_csv)
+    external_items = load_external_items(external_csv, classes=classes)
     if not external_items:
         log("[数据] 启动时未发现外部测试集 data/external.csv，将在收尾时重试")
     counts = {"train": len(train_items), "val": len(val_items), "test": len(test_items)}
@@ -1017,22 +1112,22 @@ def main(argv=None) -> int:
         if overlap:
             log(f"[数据] 警告: test 与 train/val 有 {len(overlap)} 个重复路径，请检查 split.csv")
 
-    class_counts = np.zeros(len(CLASSES), dtype=np.int64)
+    class_counts = np.zeros(len(classes), dtype=np.int64)
     for item in train_items:
         class_counts[item["label_idx"]] += 1
-    missing_classes = [CLASSES[i] for i in range(len(CLASSES)) if class_counts[i] == 0]
+    missing_classes = [classes[i] for i in range(len(classes)) if class_counts[i] == 0]
     if missing_classes:
         log(f"[数据] 警告: 训练集缺少类别 {missing_classes}，其类别权重设为 0")
     total_train = int(class_counts.sum())
-    class_weights = np.zeros(len(CLASSES), dtype=np.float64)
-    for i in range(len(CLASSES)):
+    class_weights = np.zeros(len(classes), dtype=np.float64)
+    for i in range(len(classes)):
         if class_counts[i] > 0:
-            class_weights[i] = total_train / (len(CLASSES) * class_counts[i])
-    log("[加权] " + ", ".join(f"{c}={class_weights[i]:.3f}" for i, c in enumerate(CLASSES)))
+            class_weights[i] = total_train / (len(classes) * class_counts[i])
+    log("[加权] " + ", ".join(f"{c}={class_weights[i]:.3f}" for i, c in enumerate(classes)))
 
     # Model / loaders / optimizer
     try:
-        model = build_model(len(CLASSES), pretrained=True)
+        model = build_model(len(classes), pretrained=True)
     except Exception as exc:
         raise RuntimeError(
             f"加载 ImageNet 预训练 ResNet18 失败（缓存目录 {os.environ.get('TORCH_HOME')}）: {exc}"
@@ -1043,7 +1138,7 @@ def main(argv=None) -> int:
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.epochs), eta_min=args.lr * 0.01)
     scaler = torch.amp.GradScaler("cuda" if device.type == "cuda" else "cpu", enabled=amp_enabled)
 
-    train_loader = make_loader(train_items, train_transform(), args.batch_size, shuffle=True, workers=args.workers, pin_memory=amp_enabled, persistent=args.workers > 0)
+    train_loader = make_loader(train_items, train_transform(), args.batch_size, shuffle=True, workers=args.workers, pin_memory=amp_enabled, persistent=args.workers > 0, seed=args.seed)
     val_loader = make_loader(val_items, eval_transform(), args.batch_size, shuffle=False, workers=args.workers, pin_memory=amp_enabled, persistent=args.workers > 0)
 
     best_path = artifacts_dir / "best.pt"
@@ -1058,15 +1153,30 @@ def main(argv=None) -> int:
     if last_path.is_file() and not args.fresh:
         try:
             resume = torch.load(last_path, map_location=device, weights_only=False)
+            resume_classes = resume.get("classes")
+            if resume_classes is not None and list(resume_classes) != list(classes):
+                raise RuntimeError(
+                    f"续训类别不一致：checkpoint={len(resume_classes)} 类，当前={len(classes)} 类"
+                )
+            if int(resume.get("img_size", IMG_SIZE)) != IMG_SIZE:
+                raise RuntimeError(
+                    f"续训输入尺寸不一致：checkpoint={resume.get('img_size')}，当前={IMG_SIZE}"
+                )
             model.load_state_dict(resume["model"])
             optimizer.load_state_dict(resume["optimizer"])
             scheduler.load_state_dict(resume["scheduler"])
+            if resume.get("scaler") and scaler is not None:
+                try:
+                    scaler.load_state_dict(resume["scaler"])
+                except Exception as exc:
+                    log(f"[续训] 恢复 AMP scaler 状态失败: {exc}")
+            restore_rng_state(resume.get("rng_state"))
             start_epoch = int(resume.get("epoch", 0))
             best_f1 = float(resume.get("best_f1", -1.0))
             best_epoch = int(resume.get("best_epoch", 0))
             epochs_no_improve = int(resume.get("epochs_no_improve", 0))
             history = list(resume.get("history", []))
-            training_finished = bool(resume.get("finished", False))
+            training_finished = bool(resume.get("training_complete", resume.get("finished", False)))
             if training_finished and not best_path.is_file():
                 log("[续训] 发现已完成标记但缺少 best.pt，改为从头训练")
                 training_finished = False
@@ -1075,7 +1185,7 @@ def main(argv=None) -> int:
                 best_epoch = 0
                 epochs_no_improve = 0
                 history = []
-                model = build_model(len(CLASSES), pretrained=True).to(device)
+                model = build_model(len(classes), pretrained=True).to(device)
                 optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
                 scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.epochs), eta_min=args.lr * 0.01)
                 scaler = torch.amp.GradScaler("cuda" if device.type == "cuda" else "cpu", enabled=amp_enabled)
@@ -1121,10 +1231,10 @@ def main(argv=None) -> int:
                         )
                 thermal.check()
                 train_loss = running_loss / max(1, seen)
-                val_out = evaluate(model, val_loader, criterion, device, amp_enabled, thermal)
+                val_out = evaluate(model, val_loader, criterion, device, amp_enabled, thermal, num_classes=len(classes))
                 val_probs = softmax_np(val_out["logits"], 1.0)
                 val_preds = val_probs.argmax(axis=1) if len(val_out["labels"]) else np.zeros((0,), dtype=np.int64)
-                val_metrics = classification_metrics(val_out["labels"], val_preds, CLASSES)
+                val_metrics = classification_metrics(val_out["labels"], val_preds, classes)
                 scheduler.step()
                 epoch_seconds = time.time() - epoch_start
                 record = {
@@ -1143,7 +1253,7 @@ def main(argv=None) -> int:
                     best_f1 = float(val_metrics["macro_f1"])
                     best_epoch = epoch + 1
                     epochs_no_improve = 0
-                    save_best_checkpoint(best_path, model, val_metrics, best_epoch)
+                    save_best_checkpoint(best_path, model, val_metrics, best_epoch, classes=classes)
                 else:
                     epochs_no_improve += 1
                 completed_epochs = epoch + 1
@@ -1160,6 +1270,9 @@ def main(argv=None) -> int:
                     finished=False,
                     stop_reason=None,
                     seed=args.seed,
+                    classes=classes,
+                    scaler=scaler,
+                    training_complete=False,
                 )
                 log(
                     f"Epoch {epoch + 1}/{args.epochs} 完成: train_loss={train_loss:.4f} val_loss={val_out['loss']:.4f} "
@@ -1173,9 +1286,11 @@ def main(argv=None) -> int:
                     break
         else:
             log("[续训] 训练阶段已完成，直接重新生成评估与校准产物")
+        training_finished = True
 
-        # Training phase is complete: persist a finished marker so a stop during
-        # finalization does not repeat training on the next run.
+        # Keep finished=False until finalization succeeds. If finalization is
+        # interrupted, the next run reloads last.pt, skips the completed epochs
+        # (start_epoch == epochs) and retries finalization.
         save_last_state(
             last_path,
             model,
@@ -1186,9 +1301,12 @@ def main(argv=None) -> int:
             best_epoch,
             epochs_no_improve,
             history,
-            finished=True,
+            finished=False,
             stop_reason=None,
             seed=args.seed,
+            classes=classes,
+            scaler=scaler,
+            training_complete=True,
         )
         if not best_path.is_file():
             raise RuntimeError("未找到最佳权重 best.pt，无法生成评估产物")
@@ -1216,6 +1334,8 @@ def main(argv=None) -> int:
             device,
             amp_enabled,
             thermal,
+            classes=classes,
+            labels_zh=labels_zh,
         )
         try:
             last_path.unlink(missing_ok=True)
@@ -1236,9 +1356,12 @@ def main(argv=None) -> int:
             finished=training_finished,
             stop_reason=str(exc),
             seed=args.seed,
+            classes=classes,
+            scaler=scaler,
+            training_complete=training_finished,
         )
         log(f"[温控停训] {exc}；已保存 {last_path}。重新运行同一命令将自动续训。")
-        return 0
+        return 1
     except KeyboardInterrupt:
         save_last_state(
             last_path,
@@ -1253,6 +1376,9 @@ def main(argv=None) -> int:
             finished=training_finished,
             stop_reason="KeyboardInterrupt",
             seed=args.seed,
+            classes=classes,
+            scaler=scaler,
+            training_complete=training_finished,
         )
         log(f"[中断] 已保存 {last_path}，重新运行同一命令将自动续训。")
         return 130

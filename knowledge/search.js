@@ -365,8 +365,16 @@ function normalizeScores(scores) {
 }
 
 function resolveLabel(label) {
-  const raw = String(label ?? '').trim();
+  let raw = String(label ?? '').trim();
   if (!raw) return null;
+  if (raw.includes('__')) raw = raw.slice(raw.lastIndexOf('__') + 2);
+  const aliases = {
+    septoria_leaf_spot: 'septoria',
+    spider_mites: 'mites',
+    yellow_leaf_curl_virus: 'yellow_curl',
+    mosaic_virus: 'mosaic'
+  };
+  if (aliases[raw]) raw = aliases[raw];
   if (Object.hasOwn(LABEL_NAMES, raw)) return raw;
   for (const [code, name] of Object.entries(LABEL_NAMES)) {
     if (raw === name || raw.includes(name) || name.includes(raw)) return code;

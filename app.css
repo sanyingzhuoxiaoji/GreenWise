@@ -439,6 +439,8 @@ footer{flex:none;padding:8px 22px calc(10px + env(safe-area-inset-bottom));posit
 }
 #input::placeholder{color:var(--faint)}
 .composer-row{display:flex;align-items:center;gap:6px;min-width:0}
+.crop-pick{display:flex;align-items:center;gap:4px;font-size:12px;color:var(--muted);flex:none}
+.crop-pick select{max-width:96px;padding:4px 6px;font-size:12px;border-radius:8px}
 .attach{
   display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--muted);
   padding:6px 8px;border-radius:10px;border:1px solid transparent;white-space:nowrap;

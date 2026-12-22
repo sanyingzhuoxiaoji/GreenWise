@@ -1,9 +1,15 @@
 import { Database } from 'bun:sqlite';
-import { mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { mkdirSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 
-// Tomato 10-class labels are stored as stable English codes.
-const LABELS = ['bacterial_spot', 'early_blight', 'late_blight', 'leaf_mold', 'septoria', 'mites', 'target_spot', 'yellow_curl', 'mosaic', 'healthy'];
+// Keep legacy tomato codes readable, and accept the 38 canonical multi-crop codes.
+const LEGACY_LABELS = ['bacterial_spot', 'early_blight', 'late_blight', 'leaf_mold', 'septoria', 'mites', 'target_spot', 'yellow_curl', 'mosaic', 'healthy'];
+let canonicalLabels = [];
+try {
+  const data = JSON.parse(readFileSync(join(import.meta.dir, 'data', 'full_classes.json'), 'utf8'));
+  canonicalLabels = (data.classes || []).map(item => item && item.code).filter(code => typeof code === 'string' && code);
+} catch {}
+const LABELS = [...new Set([...LEGACY_LABELS, ...canonicalLabels])];
 const LABEL_SET = new Set(LABELS);
 const RECORD_KINDS = ['watering', 'fertilizing', 'pruning', 'repotting', 'observation', 'other'];
 const RECORD_KIND_SET = new Set(RECORD_KINDS);

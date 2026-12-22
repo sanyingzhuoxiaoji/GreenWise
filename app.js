@@ -26,11 +26,12 @@ const visionEl = $('#vision'), visionText = $('#visionText');
 const menuBtn = $('#menu'), backdrop = $('#backdrop'), contextChip = $('#contextChip');
 const newPlantBtn = $('#newPlant'), libExamples = $('#libExamples');
 const photoInput = $('#photo'), attachBtn = $('#attach');
+const cropPick = $('#cropPick'), cropSel = $('#crop');
 
 let socket = null, connected = false, ready = false, busy = false, saving = false;
 let current = null;
 let photo = '';
-let plants = [], due = [], vision = null, libraryLoaded = false;
+let plants = [], due = [], vision = null, visionInfo = null, libraryLoaded = false;
 let selectedPlantId = null;
 const threads = new Map();
 let turn = null;
@@ -70,7 +71,7 @@ function pct(v) {
 }
 function labelName(code) {
   if (typeof code !== 'string' || !code) return '未知';
-  return LABELS[code] || code;
+  return (visionInfo && visionInfo.labels && visionInfo.labels[code]) || LABELS[code] || code;
 }
 function fmtElapsed(ms) {
   const n = Number(ms);
@@ -81,20 +82,32 @@ function fmtElapsed(ms) {
 /* ---------- hint & vision ---------- */
 function defaultHint() {
   if (vision === false) return '本地 CNN 尚未就绪，照片暂无法诊断，仍可文字咨询；结果仅供参考，不能替代专业诊断。';
-  return '照片仅在本机 CNN 做番茄叶片辅助识别，不上传在线模型；结果仅供参考，不能替代专业诊断。';
+  return '照片仅在本机 CNN 做叶片辅助识别，不上传在线模型；结果仅供参考，不能替代专业诊断。';
 }
 function setHint(text, cls) {
   hint.textContent = text;
   hint.className = 'hint' + (cls ? ' ' + cls : '');
 }
 function resetHint() { setHint(defaultHint()); }
+function renderCrops() {
+  const list = visionInfo && Array.isArray(visionInfo.crops) ? visionInfo.crops.filter(c => c && typeof c.code === 'string') : [];
+  const previous = cropSel.value;
+  cropSel.replaceChildren(new Option('全部作物', ''));
+  for (const c of list) cropSel.append(new Option(c.zh || c.code, c.code));
+  cropSel.value = list.some(c => c.code === previous) ? previous : '';
+  cropPick.hidden = !(vision === true && list.length > 1);
+  cropSel.disabled = !ready || busy || saving || cropPick.hidden;
+}
 function renderVision() {
   visionEl.dataset.state = vision === true ? 'ready' : vision === false ? 'off' : 'unknown';
+  const count = visionInfo && Number.isFinite(visionInfo.classes) ? visionInfo.classes : 0;
+  const multi = !!(visionInfo && typeof visionInfo.dir === 'string' && visionInfo.dir.includes('vision_multi'));
   visionText.textContent = vision === true
-    ? '本地 CNN 已就绪 · 番茄 10 类叶片识别'
+    ? `本地 CNN 已就绪 · ${multi ? `多作物 ${count || ''} 类` : `番茄 ${count || 10} 类`}叶片识别`.replace('  ', ' ')
     : vision === false
       ? '本地 CNN 未就绪 · 照片暂无法诊断'
       : '视觉服务状态读取中…';
+  renderCrops();
 }
 
 /* ---------- controls ---------- */
@@ -114,6 +127,7 @@ function update() {
   go.classList.toggle('busy', busy);
   attachBtn.disabled = locked;
   photoInput.disabled = locked;
+  cropSel.disabled = locked || cropPick.hidden;
   newPlantBtn.disabled = locked;
   libraryEl.classList.toggle('locked', busy || !ready);
 }
@@ -271,6 +285,7 @@ function applyLibrary(m) {
   plants = Array.isArray(m.plants) ? m.plants.filter(p => p && Number.isInteger(p.id)) : [];
   due = Array.isArray(m.due) ? m.due : [];
   vision = typeof m.vision === 'boolean' ? m.vision : null;
+  visionInfo = m.visionInfo && typeof m.visionInfo === 'object' ? m.visionInfo : null;
   if (selectedPlantId !== null && !plants.some(p => p.id === selectedPlantId)) {
     if (!busy) {
       dropPlantThreads(selectedPlantId);
@@ -505,11 +520,14 @@ function renderDiagnose(body, data) {
   labelRow.append(document.createTextNode(labelName(data.label)));
   if (typeof data.label === 'string') labelRow.append(el('code', '', data.label));
   main.append(labelRow);
-  const conf = el('div', 'diag-conf', '模型置信度');
+  const conf = el('div', 'diag-conf', data.crop ? '模型置信度（全局）' : '模型置信度');
   conf.append(el('strong', '', pct(data.confidence)));
   main.append(conf);
   if (data.uncertain === true) {
     main.append(el('span', 'badge', '结果不确定 · 建议补拍清晰叶片或咨询农技人员'));
+  }
+  if (data.crop && data.crop.warning) {
+    main.append(el('span', 'badge', data.crop.warning));
   }
   const top3 = Array.isArray(data.top3) ? data.top3.filter(x => x && typeof x === 'object') : [];
   if (top3.length) {
@@ -541,7 +559,13 @@ function renderDiagnose(body, data) {
     grid.append(fig);
   }
   wrap.append(grid);
-  wrap.append(el('div', 'disclaimer', '仅作番茄叶片辅助识别参考，不能替代专业诊断；诊断结果不会自动写入档案。'));
+  if (data.similar && Array.isArray(data.similar.matches) && data.similar.matches.length) {
+    wrap.append(el('div', 'disclaimer', '相似标注病例：'));
+    renderSimilar(wrap, data.similar.matches);
+  } else if (typeof data.similar_error === 'string' && data.similar_error) {
+    wrap.append(el('div', 'disclaimer', '相似病例暂不可用：' + data.similar_error));
+  }
+  wrap.append(el('div', 'disclaimer', '仅作叶片辅助识别参考，不能替代专业诊断；诊断结果不会自动写入档案。'));
   body.append(wrap);
 }
 function renderSimilar(body, matches) {
@@ -878,6 +902,7 @@ composer.onsubmit = e => {
   startTurn(text, image);
   const payload = { text, plantId: selectedPlantId };
   if (image) payload.image = image;
+  if (image && cropSel.value) payload.crop = cropSel.value;
   if (!sendMsg(payload)) {
     appendNotice('连接已断开，请点击「新对话」重新连接。', 'error');
     finish('连接中断');

@@ -60,14 +60,14 @@
       <section id="intro" aria-labelledby="introTitle">
         <svg id="botanic" viewBox="0 0 240 150" height="120" aria-hidden="true"><ellipse cx="119" cy="137" rx="76" ry="5" fill="#dfe8d6"/><path d="M113 112Q103 59 42 72Q60 115 113 112" fill="#7da962"/><path d="M121 88Q108 33 183 10Q195 73 121 88" fill="#22634a"/><path d="M111 74Q67 63 80 17Q125 35 111 74" fill="#aac86f"/><path d="M122 128Q156 67 208 85Q183 135 122 128" fill="#4f895c"/><g fill="none" stroke="#214f3a" stroke-width="2" stroke-linecap="round"><path d="M117 137Q114 77 163 34M117 127Q115 98 59 80M121 94Q113 68 89 35M117 135Q144 103 186 93"/></g><g fill="none" stroke="#bdd48d" stroke-width="1.4"><path d="M122 84Q141 51 170 27M132 68L131 47M143 54L168 45M152 107L184 95M167 101L182 108"/></g></svg>
         <h1 id="introTitle">今天，想聊聊哪株植物？</h1>
-        <p>描述叶片变化、光照和浇水情况，也可以附上一张番茄叶片照片。档案、养护记录和复查任务会按植株分别保存。</p>
+        <p>描述叶片变化、光照和浇水情况，也可以附上一张植物叶片照片。档案、养护记录和复查任务会按植株分别保存。</p>
         <div class="intro-examples" aria-label="示例问题">
           <button type="button" data-prompt="阳台番茄叶片出现了褐色斑点，帮我看看可能是什么问题？">番茄叶片有斑点</button>
           <button type="button" data-prompt="绿萝的叶子变黄了，盆土还是湿的，应该怎么处理？">绿萝黄叶怎么处理？</button>
           <button type="button" data-prompt="帮我建一份番茄档案：阳台盆栽 2 株，结果期，土培。">用一句话建立档案</button>
           <button type="button" data-prompt="上海杨浦区今天适合给露天盆栽番茄浇水吗？">今天适合浇水吗？</button>
         </div>
-        <div class="intro-meta" aria-hidden="true"><span>本地 CNN 番茄辅助识别</span><span>知识库来源可溯源</span><span>养护档案与复查日历</span></div>
+        <div class="intro-meta" aria-hidden="true"><span>本地 CNN 多作物叶片辅助识别</span><span>知识库来源可溯源</span><span>养护档案与复查日历</span></div>
       </section>
       <div id="thread" aria-live="polite"></div>
     </div>
@@ -76,7 +76,7 @@
     <form id="composer" autocomplete="off">
       <div id="preview" class="preview" hidden>
         <img id="thumb" alt="待发送照片">
-        <span>照片仅用于本机 CNN 番茄叶片辅助识别</span>
+        <span>照片仅用于本机 CNN 叶片辅助识别</span>
         <button type="button" id="remove" aria-label="移除照片">×</button>
       </div>
       <textarea id="input" rows="1" maxlength="2000" aria-label="养护问题或指令" placeholder="描述植物的情况，或让我帮你建档、记录养护…"></textarea>
@@ -86,6 +86,9 @@
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="2" y="3" width="20" height="18" rx="4"/><circle cx="8" cy="9" r="2"/><path d="m3 18 5-5 4 3 5-6 5 6"/></svg>
           添加照片
         </button>
+        <label id="cropPick" class="crop-pick" hidden title="可选：按已知作物筛选候选类别">作物
+          <select id="crop" aria-label="选择作物范围"><option value="">全部</option></select>
+        </label>
         <button type="button" id="contextChip" class="context-chip" title="切换植物档案">通用对话</button>
         <span class="spacer"></span>
         <button id="go" type="submit" disabled aria-label="发送">↑</button>

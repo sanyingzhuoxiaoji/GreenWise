@@ -1,12 +1,46 @@
 import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
-import {existsSync,mkdirSync} from 'node:fs';
-import {join,basename} from 'node:path';
+import {existsSync,mkdirSync,readFileSync} from 'node:fs';
+import {join,basename,resolve} from 'node:path';
 
 const root=import.meta.dir;
 const localPython='D:/download/Miniconda3/envs/pytor/python.exe';
 export const python=process.env.GREENWISE_PYTHON||(existsSync(localPython)?localPython:'python');
-export const visionReady=()=>existsSync(join(root,'artifacts/vision/best.pt'));
+// A model directory is publishable only after train.py has finished finalize().
+// best.pt is written during training; metrics.json is written last.
+const requiredArtifacts=['best.pt','label_map.json','calibration.json','metrics.json','cases.json','case_library.npz'];
+const artifactPath=(dir,name)=>resolve(root,dir,name);
+export const visionComplete=dir=>requiredArtifacts.every(name=>existsSync(artifactPath(dir,name)));
+export const visionDir=()=>{
+  const env=(process.env.GREENWISE_VISION_DIR||'').trim();
+  if(env)return env.replaceAll('\\','/');
+  return visionComplete('artifacts/vision_multi')?'artifacts/vision_multi':'artifacts/vision';
+};
+export const visionReady=()=>visionComplete(visionDir());
+export const visionCasesPath=()=>artifactPath(visionDir(),'cases.json');
+export function visionMeta(){
+  const dir=visionDir();
+  try{
+    const data=JSON.parse(readFileSync(artifactPath(dir,'label_map.json'),'utf8'));
+    const labels={};
+    for(const item of data.classes||[])if(item&&typeof item.code==='string')labels[item.code]=item.zh||item.code;
+    const crops=new Map();
+    try{
+      const full=JSON.parse(readFileSync(join(root,'data/full_classes.json'),'utf8'));
+      for(const item of full.classes||[])if(item&&labels[item.code]){
+        const code=item.code.includes('__')?item.code.split('__')[0]:'tomato';
+        if(!crops.has(code))crops.set(code,item.crop_zh||item.crop||code);
+      }
+    }catch{}
+    if(!crops.size){
+      for(const code of Object.keys(labels)){
+        const crop=code.includes('__')?code.split('__')[0]:'tomato';
+        if(!crops.has(crop))crops.set(crop,crop==='tomato'?'番茄':crop);
+      }
+    }
+    return {dir,complete:visionComplete(dir),classes:Object.keys(labels).length,labels,crops:[...crops].map(([code,zh])=>({code,zh})).sort((a,b)=>a.code.localeCompare(b.code))};
+  }catch{return {dir,complete:false,classes:0,labels:{},crops:[]};}
+}
 const dir='artifacts/images';
 const valid=/^[\w-]+\.jpe?g$/i;
 export function imageFile(name){return valid.test(name)?Bun.file(join(root,dir,name)):null}
@@ -29,32 +63,34 @@ export async function upload(data){
 // belongs to exactly one job, even with simultaneous browser sessions.
 let worker,queue=Promise.resolve();
 function start(){
-  const child=spawn(python,['-B','-u','vision/worker.py'],{cwd:root,stdio:['pipe','pipe','inherit'],windowsHide:true});
+  const dir=visionDir();
+  const child=spawn(python,['-B','-u','vision/worker.py'],{cwd:root,stdio:['pipe','pipe','inherit'],windowsHide:true,env:{...process.env,GREENWISE_VISION_DIR:dir}});
   const lines=createInterface({input:child.stdout})[Symbol.asyncIterator]();
   const clear=()=>{if(worker?.child===child)worker=null};
   child.on('exit',clear);child.on('error',clear);child.stdin.on('error',clear);
-  return {child,lines};
+  return {child,lines,dir};
 }
-async function request(op,path,signal){
+async function request(op,path,signal,extra={}){
   signal.throwIfAborted();
   if(op!=='quality'&&!visionReady())throw Error('尚无本地 CNN 权重，请先完成训练。');
+  if(worker&&worker.dir!==visionDir()){worker.child.kill();worker=null;}
   const {child,lines}=worker??=start();
   const stop=()=>{child.kill();worker=null};
   const deadline=AbortSignal.any([signal,AbortSignal.timeout(60000)]);
   deadline.addEventListener('abort',stop,{once:true});
   try{
-    child.stdin.write(JSON.stringify({op,path})+'\n');
+    child.stdin.write(JSON.stringify({op,path,...extra})+'\n');
     const {value,done}=await lines.next();
     if(done)throw Error('视觉进程已退出，请检查 Python 环境和权重。');
     const info=JSON.parse(value);
-    if(!info.ok)throw Error('无法分析这张照片，请重新拍摄清晰叶片。');
+    if(!info.ok)throw Error(typeof info.error==='string'&&info.error?info.error:'无法分析这张照片，请重新拍摄清晰叶片。');
     if(info.heatmap)info.heatmap=publicImage(info.heatmap);
     for(const item of info.matches||[])item.image=publicImage(item.image);
     return info;
   }finally{deadline.removeEventListener('abort',stop)}
 }
-export function vision(op,path,signal){
-  const job=queue.then(()=>request(op,path,signal));
+export function vision(op,path,signal,extra={}){
+  const job=queue.then(()=>request(op,path,signal,extra));
   queue=job.catch(()=>{});
   return job;
 }

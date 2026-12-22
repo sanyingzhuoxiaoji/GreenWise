@@ -19,3 +19,4 @@ __pycache__/
 *.key
 *.key.tmp
 /HANDOFF.md
+/ACCEPTANCE_REVIEW.md

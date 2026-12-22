@@ -20,16 +20,26 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+REQUIRED_ARTIFACTS = (
+    "best.pt",
+    "label_map.json",
+    "calibration.json",
+    "metrics.json",
+    "cases.json",
+    "case_library.npz",
+)
+
+
+def _artifacts_complete(path: Path) -> bool:
+    return all((path / name).is_file() for name in REQUIRED_ARTIFACTS)
+
 warnings.filterwarnings("ignore")
 
 from vision.common import (  # noqa: E402
-    BEST_PT,
-    CASE_NPZ,
     CLASSES,
     IMAGES_DIR,
     IMAGENET_LEAF_COMPATIBLE,
     LABELS_ZH,
-    OOD_NPZ,
     GradCAM,
     assess_quality,
     atomic_save_image,
@@ -65,15 +75,39 @@ def _configure_stdio() -> None:
             pass
 
 
+def _resolve_artifacts_dir() -> Path:
+    """Active model artifact directory.
+
+    ``GREENWISE_VISION_DIR`` wins when set (vision.js passes it); otherwise use
+    the multi-crop model when present, falling back to the original tomato model.
+    """
+    raw = os.environ.get("GREENWISE_VISION_DIR", "").strip()
+    if raw:
+        path = Path(raw)
+        return path if path.is_absolute() else (ROOT / path)
+    multi = ROOT / "artifacts" / "vision_multi"
+    if _artifacts_complete(multi):
+        return multi
+    return ROOT / "artifacts" / "vision"
+
+
 class VisionEngine:
     def __init__(self):
         self.device = self._pick_device()
+        self.artifacts_dir = _resolve_artifacts_dir()
+        self.best_pt = self.artifacts_dir / "best.pt"
+        self.case_npz = self.artifacts_dir / "case_library.npz"
+        self.ood_npz = self.artifacts_dir / "ood_reference.npz"
+        self.label_map_path = self.artifacts_dir / "label_map.json"
         self.model = None
         self.gradcam: GradCAM | None = None
         self.classes = list(CLASSES)
+        self.labels_zh = dict(LABELS_ZH)
         self.temperature = 1.0
         self.threshold = 0.6
         self._model_mtime: int | None = None
+        self._label_mtime: int | None = None
+        self._calibration_mtime: int | None = None
         self.case_emb: np.ndarray | None = None
         self.case_paths: list[str] = []
         self.case_labels: list[str] = []
@@ -95,34 +129,71 @@ class VisionEngine:
 
     # -- lazy artifact loading (allows worker to start before training finishes) --
     def _ensure_model(self) -> None:
-        if not BEST_PT.is_file():
+        if not _artifacts_complete(self.artifacts_dir):
+            raise RuntimeError("视觉模型产物不完整（训练可能仍在收尾），请等待训练完成或切换完整模型")
+        if not self.best_pt.is_file():
             raise RuntimeError("视觉模型尚未就绪，请先完成训练")
-        mtime = BEST_PT.stat().st_mtime_ns
-        if self.model is not None and self._model_mtime == mtime:
+        mtime = self.best_pt.stat().st_mtime_ns
+        label_mtime = self.label_map_path.stat().st_mtime_ns
+        calibration_path = self.artifacts_dir / "calibration.json"
+        calibration_mtime = calibration_path.stat().st_mtime_ns
+        if (
+            self.model is not None
+            and self._model_mtime == mtime
+            and self._label_mtime == label_mtime
+            and self._calibration_mtime == calibration_mtime
+        ):
             return
         try:
-            model, ckpt = load_checkpoint(BEST_PT, self.device)
+            model, ckpt = load_checkpoint(self.best_pt, self.device)
         except Exception as exc:
-            log(f"加载权重失败 {BEST_PT.name}: {exc}")
+            log(f"加载权重失败 {self.best_pt.name}: {exc}")
             raise RuntimeError("视觉模型权重无法加载，请重新训练") from exc
         if self.gradcam is not None:
             self.gradcam.close()
         self.classes = list(ckpt.get("classes", CLASSES))
-        self.temperature = float(ckpt.get("temperature", 1.0) or 1.0)
-        self.threshold = float(ckpt.get("confidence_threshold", 0.6) or 0.6)
+        try:
+            label_map = json.loads(self.label_map_path.read_text(encoding="utf-8-sig"))
+            label_codes = [
+                str(entry["code"])
+                for entry in label_map.get("classes", [])
+                if isinstance(entry, dict) and isinstance(entry.get("code"), str)
+            ]
+            if label_codes != self.classes:
+                raise ValueError("label_map.json 类别顺序与权重不一致")
+        except Exception as exc:
+            log(f"读取 label_map.json 失败: {exc}")
+            raise RuntimeError("视觉模型标签映射与权重不一致，请重新生成产物") from exc
+        labels_zh = dict(LABELS_ZH)
+        for entry in label_map.get("classes", []):
+            if isinstance(entry, dict) and isinstance(entry.get("code"), str):
+                labels_zh[entry["code"]] = str(entry.get("zh") or entry["code"])
+        self.labels_zh = {code: labels_zh.get(code, code) for code in self.classes}
+        try:
+            calibration = json.loads(calibration_path.read_text(encoding="utf-8-sig"))
+        except Exception as exc:
+            log(f"读取 calibration.json 失败: {exc}")
+            raise RuntimeError("视觉模型校准文件无法读取，请重新生成产物") from exc
+        self.temperature = float(calibration.get("temperature", ckpt.get("temperature", 1.0)) or 1.0)
+        self.threshold = float(calibration.get("confidence_threshold", ckpt.get("confidence_threshold", 0.6)) or 0.6)
         self.model = model
         self.gradcam = GradCAM(model)
         self._model_mtime = mtime
-        log(f"已加载视觉模型: {len(self.classes)} 类, T={self.temperature}, threshold={self.threshold}, device={self.device}")
+        self._label_mtime = label_mtime
+        self._calibration_mtime = calibration_mtime
+        log(
+            f"已加载视觉模型: {len(self.classes)} 类, 目录={self.artifacts_dir.name}, "
+            f"T={self.temperature}, threshold={self.threshold}, device={self.device}"
+        )
 
     def _ensure_cases(self) -> None:
-        if not CASE_NPZ.is_file():
+        if not self.case_npz.is_file():
             raise RuntimeError("病例库尚未生成，请先完成训练")
-        mtime = CASE_NPZ.stat().st_mtime_ns
+        mtime = self.case_npz.stat().st_mtime_ns
         if self.case_emb is not None and self._cases_mtime == mtime:
             return
         try:
-            with np.load(CASE_NPZ, allow_pickle=False) as data:
+            with np.load(self.case_npz, allow_pickle=False) as data:
                 emb = np.asarray(data["embeddings"], dtype=np.float32)
                 paths = [str(p) for p in data["paths"]]
                 labels = [str(x) for x in data["labels"]]
@@ -140,14 +211,14 @@ class VisionEngine:
         log(f"已加载病例库: {len(paths)} 例")
 
     def _ensure_ood(self) -> bool:
-        """Load the ImageNet tomato reference bank when available."""
-        if not OOD_NPZ.is_file():
+        """Load the ImageNet leaf reference bank when available."""
+        if not self.ood_npz.is_file():
             return False
-        mtime = OOD_NPZ.stat().st_mtime_ns
+        mtime = self.ood_npz.stat().st_mtime_ns
         if self.ood_ref is not None and self._ood_mtime == mtime:
             return True
         try:
-            with np.load(OOD_NPZ, allow_pickle=False) as data:
+            with np.load(self.ood_npz, allow_pickle=False) as data:
                 emb = np.asarray(data["embeddings"], dtype=np.float32)
                 threshold = float(data["threshold"][0]) if "threshold" in data.files else 0.75
         except Exception as exc:
@@ -212,11 +283,11 @@ class VisionEngine:
         if sim is not None:
             info["ood_similarity"] = round(sim, 4)
             if sim < self.ood_threshold:
-                ood_reason = "图像内容与番茄叶片差异较大，可能超出识别范围"
+                ood_reason = "图像内容与训练叶片差异较大，可能超出识别范围"
         elif not info["out_of_scope"]:
             plant_like = self._imagenet_plant_like(image)
             if plant_like is False:
-                ood_reason = "图像内容不是番茄叶片，超出识别范围"
+                ood_reason = "图像内容不是植物叶片，超出识别范围"
         if ood_reason:
             info["out_of_scope"] = True
             info["pass"] = False
@@ -233,31 +304,58 @@ class VisionEngine:
         info = self._assess(image)
         return {"ok": True, **info}
 
-    def op_diagnose(self, rel_path: str) -> dict:
+    def op_diagnose(self, rel_path: str, crop: str | None = None) -> dict:
         path = resolve_project_path(rel_path)
         image = load_image_rgb(path, max_side=1024)
         quality = self._assess(image)
-        if quality["out_of_scope"]:
-            raise ValueError("图片内容超出番茄叶片识别范围，请上传清晰的番茄叶片照片")
+        if not quality["pass"]:
+            raise ValueError(f"照片质检未通过：{quality['reason']}。请重新拍摄清晰的植物叶片照片")
         self._ensure_model()
 
         cropped = center_crop_rgb(image)
         tensor = image_to_tensor(cropped).unsqueeze(0).to(self.device)
         with torch.inference_mode():
             logits = self.model(tensor).float().cpu().numpy()[0]
-        probs = softmax_np(logits[None, :], self.temperature)[0]
-        order = np.argsort(-probs)
-        top_idx = int(order[0])
-        confidence = float(probs[top_idx])
-        label = self.classes[top_idx] if top_idx < len(self.classes) else str(top_idx)
-        top3 = [
-            {
-                "label": self.classes[int(i)] if int(i) < len(self.classes) else str(int(i)),
-                "confidence": round(float(probs[int(i)]), 4),
+        global_probs = softmax_np(logits[None, :], self.temperature)[0]
+        valid_idx = list(range(len(self.classes)))
+        conditional_probs = global_probs
+        crop_info = None
+        if crop:
+            prefix = str(crop).strip().lower().replace(" ", "_").replace("-", "_")
+            keep = [i for i, code in enumerate(self.classes) if code.lower().split("__", 1)[0] == prefix]
+            if not keep and prefix == "tomato" and all("__" not in code for code in self.classes):
+                keep = list(range(len(self.classes)))
+            if not keep:
+                raise ValueError(f"未知作物: {crop}")
+            valid_idx = keep
+            conditional_probs = softmax_np(logits[keep][None, :], self.temperature)[0]
+            crop_info = {
+                "code": prefix,
+                "class_count": len(keep),
+                "warning": "该作物在训练集中只有 1 个类别，条件概率恒为 100%，请以全局置信度为准"
+                if len(keep) == 1
+                else None,
             }
-            for i in order[:3]
-        ]
-        uncertain = bool(confidence < self.threshold or not quality["pass"])
+        cond_map = {idx: float(conditional_probs[pos]) for pos, idx in enumerate(valid_idx)}
+        order = sorted(valid_idx, key=lambda i: -float(global_probs[i]))
+        top_idx = int(order[0])
+        confidence = float(global_probs[top_idx])
+        conditional_confidence = cond_map[top_idx]
+        label = self.classes[top_idx] if top_idx < len(self.classes) else str(top_idx)
+
+        def item_for(idx: int) -> dict:
+            entry = {
+                "label": self.classes[idx] if idx < len(self.classes) else str(idx),
+                "label_zh": self.labels_zh.get(self.classes[idx], self.classes[idx]) if idx < len(self.classes) else str(idx),
+                "confidence": round(float(global_probs[idx]), 4),
+            }
+            if crop:
+                entry["conditional_confidence"] = round(cond_map[idx], 4)
+            return entry
+
+        top3 = [item_for(int(i)) for i in order[:3]]
+        distribution = [item_for(int(i)) for i in order]
+        uncertain = bool(confidence < self.threshold or not quality["pass"] or (crop_info and crop_info["warning"]))
 
         try:
             cam, _ = self.gradcam.generate(tensor, top_idx)
@@ -272,10 +370,13 @@ class VisionEngine:
         return {
             "ok": True,
             "label": label,
-            "label_zh": LABELS_ZH.get(label, label),
+            "label_zh": self.labels_zh.get(label, label),
             "confidence": round(confidence, 4),
+            "conditional_confidence": round(conditional_confidence, 4),
             "uncertain": uncertain,
             "top3": top3,
+            "distribution": distribution,
+            "crop": crop_info,
             "heatmap": f"artifacts/images/{name}",
             "threshold": round(self.threshold, 3),
             "quality": {"pass": quality["pass"], "reason": quality["reason"]},
@@ -338,11 +439,14 @@ def handle_request(engine: VisionEngine, line: str) -> dict:
         return {"ok": False, "error": "不支持的 op"}
     if not isinstance(rel_path, str) or not rel_path.strip():
         return {"ok": False, "error": "缺少图片路径"}
+    crop = req.get("crop")
+    if crop is not None and (not isinstance(crop, str) or not crop.strip()):
+        return {"ok": False, "error": "crop 必须是非空字符串"}
     try:
         if op == "quality":
             return engine.op_quality(rel_path)
         if op == "diagnose":
-            return engine.op_diagnose(rel_path)
+            return engine.op_diagnose(rel_path, crop)
         return engine.op_similar(rel_path)
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}

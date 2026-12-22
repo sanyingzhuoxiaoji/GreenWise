@@ -29,9 +29,19 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data"
 SPLIT_CSV = DATA_DIR / "split.csv"
+FULL_SPLIT_CSV = DATA_DIR / "full_split.csv"
+FULL_CLASSES_JSON = DATA_DIR / "full_classes.json"
 NEGATIVE_CSV = DATA_DIR / "negative" / "sources.csv"
 WORKER_SCRIPT = "vision/worker.py"
 DEFAULT_OUTPUT = ROOT / "eval-output" / "rejection.json"
+REQUIRED_ARTIFACTS = (
+    "best.pt",
+    "label_map.json",
+    "calibration.json",
+    "metrics.json",
+    "cases.json",
+    "case_library.npz",
+)
 
 CLASSES = [
     "bacterial_spot",
@@ -45,6 +55,37 @@ CLASSES = [
     "mosaic",
     "healthy",
 ]
+
+
+def _active_model_dir() -> Path:
+    raw = os.environ.get("GREENWISE_VISION_DIR", "").strip()
+    if raw:
+        path = Path(raw)
+        return path if path.is_absolute() else ROOT / path
+    multi = ROOT / "artifacts" / "vision_multi"
+    if all((multi / name).is_file() for name in REQUIRED_ARTIFACTS):
+        return multi
+    return ROOT / "artifacts" / "vision"
+
+
+def _model_split_defaults(model_dir: Path) -> tuple[Path, Path | None]:
+    label_map = model_dir / "label_map.json"
+    codes: list[str] = []
+    try:
+        payload = json.loads(label_map.read_text(encoding="utf-8-sig"))
+        codes = [str(item["code"]) for item in payload.get("classes", []) if isinstance(item, dict) and item.get("code")]
+    except (OSError, ValueError, TypeError):
+        pass
+    if any("__" in code for code in codes) and FULL_SPLIT_CSV.is_file() and FULL_CLASSES_JSON.is_file():
+        return FULL_SPLIT_CSV, FULL_CLASSES_JSON
+    return SPLIT_CSV, None
+
+
+def _load_class_codes(path: Path | None) -> list[str]:
+    if path is None or not path.is_file():
+        return []
+    payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    return [str(item["code"]) for item in payload.get("classes", []) if isinstance(item, dict) and item.get("code")]
 
 
 class WorkerError(RuntimeError):
@@ -177,6 +218,23 @@ class Worker:
             pass
 
 
+def normalize_prediction_label(label: str) -> str:
+    """Map canonical multi-crop tomato codes back to the legacy 10-class names."""
+    mapping = {
+        "tomato__bacterial_spot": "bacterial_spot",
+        "tomato__early_blight": "early_blight",
+        "tomato__late_blight": "late_blight",
+        "tomato__leaf_mold": "leaf_mold",
+        "tomato__septoria_leaf_spot": "septoria",
+        "tomato__spider_mites": "mites",
+        "tomato__target_spot": "target_spot",
+        "tomato__yellow_leaf_curl_virus": "yellow_curl",
+        "tomato__mosaic_virus": "mosaic",
+        "tomato__healthy": "healthy",
+    }
+    return mapping.get(label, label)
+
+
 def evaluate_one(worker: Worker, item: dict) -> dict:
     kind = item["kind"]
     expected = item.get("label") if kind == "normal" else None
@@ -238,7 +296,7 @@ def evaluate_one(worker: Worker, item: dict) -> dict:
     entry["decision"] = "accept"
     entry["accepted"] = True
     if kind == "normal":
-        entry["correct"] = label == expected
+        entry["correct"] = normalize_prediction_label(label) == normalize_prediction_label(expected)
     return entry
 
 
@@ -264,7 +322,7 @@ def tally(bucket: dict, entry: dict) -> None:
         bucket["reject_uncertain"] += 1
     else:
         bucket["errors"] += 1
-    bucket["rejected"] = bucket["count"] - bucket["accepted"]
+    bucket["rejected"] = bucket["reject_quality"] + bucket["reject_uncertain"]
 
 
 def rate(numerator: int, denominator: int) -> float | None:
@@ -275,14 +333,20 @@ def rate(numerator: int, denominator: int) -> float | None:
 
 def finalize_normal(bucket: dict) -> dict:
     out = dict(bucket)
-    out["rejection_rate"] = rate(out["rejected"], out["count"])
+    out["evaluated"] = out["count"] - out["errors"]
+    out["error_rate"] = rate(out["errors"], out["count"])
+    out["complete"] = out["errors"] == 0
+    out["rejection_rate"] = rate(out["rejected"], out["evaluated"])
     out["accepted_accuracy"] = rate(out["correct"], out["accepted"])
     return out
 
 
 def finalize_negative(bucket: dict) -> dict:
     out = dict(bucket)
-    out["false_accept_rate"] = rate(out["accepted"], out["count"])
+    out["evaluated"] = out["count"] - out["errors"]
+    out["error_rate"] = rate(out["errors"], out["count"])
+    out["complete"] = out["errors"] == 0
+    out["false_accept_rate"] = rate(out["accepted"], out["evaluated"])
     return out
 
 
@@ -312,6 +376,8 @@ def summarize(entries: list[dict], classes: list[str]) -> tuple[dict, dict]:
     normal_summary = finalize_normal(normal_total)
     negative_summary = finalize_negative(negative_total)
     summary = {
+        "complete": overall["errors"] == 0,
+        "errors": overall["errors"],
         "negative_false_accept_rate": negative_summary["false_accept_rate"],
         "normal_rejection_rate": normal_summary["rejection_rate"],
         "accepted_accuracy": normal_summary["accepted_accuracy"],
@@ -337,14 +403,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=42, help="抽样随机种子，默认 42")
     parser.add_argument("--per-class", type=int, default=5, help="每个类别抽取的正常测试图片数，默认 5")
     parser.add_argument("--split", default="test", help="split.csv 中使用的划分，默认 test")
+    parser.add_argument("--split-csv", default="", help="覆盖自动选择的数据清单（如 data/full_split.csv）")
+    parser.add_argument("--classes-json", default="", help="覆盖自动选择的类别 JSON（如 data/full_classes.json）")
     parser.add_argument("--output", default=str(DEFAULT_OUTPUT), help="输出 JSON 路径，默认 eval-output/rejection.json")
     args = parser.parse_args(argv)
     if args.per_class < 1:
         parser.error("--per-class 必须为正整数")
 
+    model_dir = _active_model_dir()
+    default_split, default_classes = _model_split_defaults(model_dir)
+    split_csv = Path(args.split_csv) if args.split_csv else default_split
+    if not split_csv.is_absolute():
+        split_csv = ROOT / split_csv
+    classes_json = Path(args.classes_json) if args.classes_json else default_classes
+    if classes_json is not None and not classes_json.is_absolute():
+        classes_json = ROOT / classes_json
+
     try:
-        split_rows = read_csv(SPLIT_CSV, ["path", "label", "split"])
+        split_rows = read_csv(split_csv, ["path", "label", "split"])
         negative_rows = read_csv(NEGATIVE_CSV, ["path", "category", "url"])
+        declared_classes = _load_class_codes(classes_json)
     except (OSError, ValueError) as exc:
         print(f"读取数据清单失败：{exc}", file=sys.stderr)
         return 1
@@ -359,7 +437,13 @@ def main(argv: list[str] | None = None) -> int:
     by_class: dict[str, list[dict]] = defaultdict(list)
     for row in test_rows:
         by_class[row["label"]].append(row)
-    classes = list(CLASSES) + sorted(label for label in by_class if label not in CLASSES)
+    base_classes = declared_classes or list(CLASSES)
+    classes = base_classes + sorted(label for label in by_class if label not in base_classes)
+    other_split_paths = {
+        row["path"]
+        for row in split_rows
+        if row.get("path") and row.get("split", "").lower() != split_name
+    }
 
     rng = random.Random(args.seed)
     normal_items: list[dict] = []
@@ -412,11 +496,20 @@ def main(argv: list[str] | None = None) -> int:
     output_path = Path(args.output)
     if not output_path.is_absolute():
         output_path = ROOT / output_path
+    def rel(path: Path) -> str:
+        try:
+            return path.resolve().relative_to(ROOT).as_posix()
+        except (OSError, ValueError):
+            return str(path)
+    sampled_overlap = sorted({item["path_raw"] for item in normal_items if item["path_raw"] in other_split_paths})
     payload = {
         "meta": {
             "seed": args.seed,
             "per_class": args.per_class,
             "split": split_name,
+            "model_dir": rel(model_dir),
+            "split_csv": rel(split_csv),
+            "classes_json": rel(classes_json) if classes_json is not None else None,
             "worker": WORKER_SCRIPT,
             "python": sys.executable,
             "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
@@ -427,8 +520,11 @@ def main(argv: list[str] | None = None) -> int:
             "negative_sampled": len(negative_items),
             "classes": classes,
             "test_counts_by_class": {label: len(by_class.get(label, [])) for label in classes},
+            "normal_split_counts": {label: len(by_class.get(label, [])) for label in classes},
+            "sampled_overlap_with_train_val": len(sampled_overlap),
+            "sampled_overlap_paths": sampled_overlap[:20],
             "negative_counts_by_category": dict(sorted(negative_category_counts.items())),
-            "note": "质量未通过或 uncertain=True 记为拒识；worker 调用失败计入 errors 并视为拒识。",
+            "note": "质量未通过或 uncertain=True 记为拒识；worker 调用失败计入 errors，并从拒识率/误接受率分母中排除；errors>0 时评估不完整。",
         },
         "summary": summary,
         "groups": groups,
