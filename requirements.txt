@@ -1,0 +1,33 @@
+# GreenWise Python dependencies
+# Environment: Windows 11 x64, Python 3.10.20 (conda env "pytor"),
+#              PyTorch 2.10.0+cu128 / torchvision 0.25.0+cu128, NVIDIA RTX 5060 Laptop GPU.
+# Install:
+#   D:\download\Miniconda3\envs\pytor\python.exe -m pip install -r requirements.txt
+# Bun side has no npm dependencies (Bun built-ins + bun:sqlite only).
+
+# --- Core runtime / training / vision ---
+# Tested with CUDA 12.8 wheels (2.10.0+cu128 / 0.25.0+cu128).
+# On another CUDA setup, install matching wheels, e.g.:
+#   pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cu128
+torch==2.10.0
+torchvision==0.25.0
+numpy==2.2.6
+Pillow==12.0.0
+
+# --- Data preparation (fetch_data.py) ---
+pandas==2.3.3
+# fetch_data.py reads Parquet via pyarrow. If installing into the project cache:
+#   pip install --target .cache/pylib pyarrow==25.0.1
+pyarrow==25.0.1
+
+# --- Training plots (vision/train.py) ---
+matplotlib==3.10.8
+
+# --- Knowledge-base semantic search (knowledge/embed.py) ---
+# Optional at runtime: if missing/model unavailable, search.js falls back to BM25 + local concepts.
+onnxruntime==1.23.2
+
+# --- Optional delivery tools (delivery_tools/report.py, delivery_tools/movie.py) ---
+# Not required to run the web app, training, or evaluation.
+python-docx
+imageio-ffmpeg

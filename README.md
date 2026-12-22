@@ -1,0 +1,447 @@
+# GreenWise · 植物养护智能体
+
+GreenWise 是《智能数据分析》期末综合作业中的**技术路线二（深度学习 + 大模型与智能体）**项目：用户用自然语言或番茄叶片照片提问，智能体规划并调用**本地自建 ResNet18 图像分类模型**、中文知识库检索、实时/历史天气、SQLite 植物档案与复查计划等工具，最后由大模型组织回答，并记录可追溯的工具调用日志。
+
+> 本地 CNN 是 Agent 的一个真实工具（`diagnose`），不是与聊天并列的演示页面；照片必须先经过 `quality` 质检，合格后才允许调用 `diagnose`，无权重或质检不通过时会明确拒绝，不会伪造诊断。
+
+---
+
+## 1. 项目简介
+
+- **入口**：浏览器聊天界面（`index.html` / `app.js`），支持文字、JPG/PNG/WebP 照片、模型与思考档位切换、植物档案侧栏、到期任务、工具卡片、确认卡片、停止生成、调用日志、报告与日历。
+- **技术路线**：本地 PyTorch ResNet18（ImageNet 预训练迁移学习）负责番茄叶片 10 类初筛与 Grad-CAM 热力图；同济 DeepSeek-V4.1-Flash 或智谱 GLM-5.4 Coding Plan 负责自然语言规划、工具选择与回答组织；知识库使用中文 BM25 + BGE-small-zh 向量混合检索。
+- **能力边界**：照片仅做**番茄叶片**初筛，结果是候选类别而非确诊；置信度不代表病害严重程度；不提供农药剂量。
+- **可评估**：内置 25 条智能体测试任务（20 条主任务 + 5 条注入/幻觉核查）、照片任务 `full/cnn/plain` 三组对照，以及正常图/负例拒识评估脚本。
+
+---
+
+## 2. 系统架构与请求流程
+
+```mermaid
+flowchart LR
+  U[浏览器<br/>index.html / app.js / app.css] -->|WebSocket /chat| S[server.js<br/>Bun · 127.0.0.1:7381]
+  S --> A[agent.js<br/>系统提示 / 工具白名单 / Schema 校验<br/>照片门控 / 确认 / 重试 / 上下文]
+  A -->|OpenAI 兼容 SSE| L[同济 DeepSeek-V4.1-Flash<br/>或 智谱 GLM-5.4 Coding Plan]
+  A --> V[vision.js → vision/worker.py<br/>ResNet18 + 校准 + Grad-CAM + 病例库]
+  A --> K[knowledge/search.js<br/>BM25 + BGE-small-zh ONNX]
+  A --> W[environment.js / weather.js<br/>uapis.cn 天气 + 固定风险规则]
+  A --> M[memory.js<br/>SQLite 档案 / 记录 / 诊断 / 复查]
+  A --> E[exports.js<br/>events.sqlite / 脱敏 / 报告 / ICS]
+  S --> R[/logs · /report/:id · /calendar/:id · /images/:file/]
+```
+
+一次对话的流程：
+
+1. 浏览器通过 WebSocket `/chat` 发送 `{text, image?, plantId}`；照片在前端压缩为最长边 900px、dataURL ≤ 950000 字符的 JPEG。
+2. `server.js` 校验 Host/Origin、输入长度与图片格式，按 `provider:plantId:group` 隔离上下文，再调用 `agent.js`。
+3. `agent.js` 拼接系统提示词、当前日期、当前植物档案摘要与最近对话，向模型发送**白名单工具**的 JSON Schema。
+4. 模型返回 `tool_calls` 后，`agent.js` 做工具白名单、参数 Schema 校验与敏感输入过滤，再分发到视觉、知识、天气、档案或导出模块；结果写回对话继续下一轮，最多 8 轮。
+5. 写入类工具（建档/改档/删档、记录、复查计划）执行前由系统弹出确认卡片；用户拒绝后不会重复写入。
+6. 每轮文本通过 SSE 流式返回浏览器；每次工具调用和整轮请求写入 `events.sqlite`，页面 `/logs` 可查看最近 200 条脱敏记录。
+
+---
+
+## 3. 目录结构
+
+```text
+GreenWise/
+├─ README.md                 项目说明（本文件）
+├─ requirements.txt          Python 依赖（Bun 无 npm 依赖）
+├─ SUBMISSION_CHECKLIST.md   提交前核对清单与团队贡献声明占位
+├─ start.cmd                 Windows 启动脚本（设置项目内缓存并运行 bun server.js）
+├─ server.js                 统一服务入口：静态页面、WebSocket、SQLite、报告/日历/日志路由
+├─ agent.js                  系统提示词、12 工具白名单/Schema、照片门控、确认、重试、安全过滤
+├─ chat.js                   OpenAI 兼容 SSE 解析（跨事件 tool_calls、思考档位、错误分类）
+├─ keys.js                   API Key 读写（.local/<provider>.key，原子写入）
+├─ environment.js            天气/历史天气/环境风险工具
+├─ weather.js                uapis.cn 天气接口封装与超时处理
+├─ memory.js                 SQLite 档案/记录/诊断/复查计划与输入校验
+├─ exports.js                脱敏、调用日志、HTML 报告、ICS 日历
+├─ vision.js                 图片上传校验、Python worker 串行队列与超时
+├─ index.html / app.css / app.js  前端界面与交互
+├─ safety.test.js            4 条安全/边界测试（bun:test）
+├─ fetch_data.py             PlantVillage 下载、叶片分组、70/15/15 划分、PlantDoc 外部集
+├─ knowledge/
+│  ├─ entries.js             37 条中文养护/病害知识条目（含公开来源 URL）
+│  ├─ search.js              BM25 + BGE 混合检索与本地概念回退
+│  ├─ embed.py               ONNX Runtime CPU 向量编码（BGE-small-zh）
+│  ├─ fetch-model.mjs        下载 BGE-small-zh ONNX 量化模型到 .cache
+│  ├─ build.js               构建 artifacts/knowledge/doc-vectors.json
+│  └─ test.js                知识库检索功能测试
+├─ vision/
+│  ├─ common.py              共享常量、图像预处理、校准、Grad-CAM、质量检查
+│  ├─ train.py               ResNet18 训练、温控、校准、OOD、病例库、测试/外部预测
+│  └─ worker.py              常驻视觉 worker（stdin/stdout JSON：quality/diagnose/similar）
+├─ evaluation/
+│  ├─ items.js               25 条评估任务（T01–T20 + S01–S05）
+│  ├─ run.js                 真实 WebSocket 评估器与汇总/失败/人工抽检输出
+│  ├─ negative.py            下载并校验 24 张 Wikimedia Commons 负例
+│  ├─ rejection.py           正常测试抽样 + 负例拒识评估
+│  └─ fixtures/              healthy / blight / blur / other 四张测试样图（gitignore）
+├─ delivery_tools/
+│  ├─ report.py              按 delivery/report.json 生成 Word 报告（可选）
+│  ├─ movie.py               按 delivery/scenes.json 合成演示视频（可选）
+│  └─ package.py             白名单打包源码、权重与评估结果，排除 .local/密钥/SQLite
+├─ data/                     下载的数据与清单（gitignore，不提交原始图片）
+├─ artifacts/                模型权重、指标、病例库、知识向量、上传/热力图（gitignore）
+├─ .local/                   密钥、用户 SQLite、日志数据库（gitignore）
+├─ .cache/                   模型/依赖缓存、训练日志、临时文件（gitignore）
+├─ eval-output/              评估服务数据库与评估结果（gitignore）
+├─ delivery/                 报告/视频/打包产物（gitignore）
+└─ HANDOFF.md                内部交接说明（gitignore，不随课程材料提交）
+```
+
+`data/` 内主要产物：`tomato/<label>/*.jpg`、`split.csv`、`metadata.csv`、`source.json`、`plantdoc/`、`external.csv`、`negative/`（24 张负例与 `sources.csv`）。  
+`artifacts/vision/` 内主要产物：`best.pt`、`metrics.json`、`per_class_f1.csv`、`confusion_matrix*.png`、`training_curve.png`、`calibration.json`、`calibration_curve.png`、`case_library.npz`、`cases.json`、`ood_reference.npz`、`label_map.json`、`test_predictions.csv`、`external_predictions.csv`。
+
+---
+
+## 4. 数据来源与许可
+
+| 数据/资源 | 用途与规模 | 来源 | 许可与归属 |
+| --- | --- | --- | --- |
+| PlantVillage 番茄主集 | 10 类、18,160 张 256×256 RGB JPEG；划分 train 12,707 / val 2,732 / test 2,721（按叶片组 70/15/15，seed 42，8,455 组，跨 split 泄漏组 0） | Hugging Face `geraldmc/plantvillage-full`（revision `f808f2706d3ce50ce14652d2b6863d3cc30cf9c4`，Parquet 重发布）；上游 `spMohanty/PlantVillage-Dataset`（commit `7f7ecc7e1eaca78107e3affe7cb5abd9427e139a`）；论文 Mohanty, Hughes, Salathé (2016) | HF 重发布为 **CC0-1.0**；上游 PlantVillage 为 **CC-BY-SA-3.0**。再分发时须保留上游署名与相同方式共享要求 |
+| 叶片分组映射 | 恢复 Target_Spot 等缺 `leaf_id` 图片的真实叶片组；缺失 `leaf_id` 的图片另按类内 MD5 与 dHash 汉明距离 ≤5 并查集合并近似图 | Hugging Face `mohanty/PlantVillage` 的 `leaf_grouping/leaf-map.json` | 随上游数据集发布；脚本记录来源与映射规则 |
+| PlantDoc 外部测试集 | 真实田间照片外部测试；8 个语义重合类、69 张（bacterial_spot 9、early_blight 9、late_blight 10、leaf_mold 6、septoria 11、yellow_curl 6、mosaic 10、healthy 8） | GitHub `pratikkayal/PlantDoc-Dataset`（test split）；论文 Singh et al. (2020), PlantDoc, CoDS-COMAD 2020 | **CC-BY-4.0**；PlantDoc test 无 `target_spot` 与 `mites` 类，已排除并在 `data/source.json` 说明 |
+| 负例集（范围外/非番茄） | 24 张：猫 6、狗 6、生活物品 6、非番茄植物 6；用于拒识评估 | Wikimedia Commons，逐图来源页与许可记录在 `evaluation/negative.py`、`.cache/negative/manifest.json`、`data/negative/sources.csv` | Wikimedia Commons 逐图许可：**CC0 / CC BY / CC BY-SA**（含 CC BY 3.0/4.0、CC BY-SA 2.0/2.5/3.0/4.0）；再分发须保留作者署名与许可链接 |
+| 中文知识库 | 37 条整理资料（番茄 10 类病害/养护、绿萝/多肉/龟背竹、天气风险、农药安全、复查清单等），每条含公开来源 URL | `knowledge/entries.js` 中逐条标注 `url`/`refs` | 内容为公开资料整理，引用来源见条目 URL；使用时请保留来源链接 |
+| 语义检索模型 | BGE-small-zh-v1.5 ONNX 量化模型（512 维，CPU） | `knowledge/fetch-model.mjs` 从 `hf-mirror.com/Xenova/bge-small-zh-v1.5` 下载到 `.cache/bge-small-zh`（可用 `BGE_MIRROR` 覆盖镜像） | 模型归属 BAAI；具体许可以 Hugging Face 模型页为准；未下载时自动回退本地词法/概念检索 |
+| 天气数据 | 实时/逐小时/逐日预报、最近 7 天历史天气 | `uapis.cn` 公开接口（`weather.js`、`environment.js`） | 第三方公开接口，可用性以服务方为准；不保证数据完整性 |
+
+10 个番茄类别代码：`bacterial_spot`（细菌性斑点病）、`early_blight`（早疫病）、`late_blight`（晚疫病）、`leaf_mold`（叶霉病）、`septoria`（斑枯病）、`mites`（二斑叶螨/红蜘蛛危害）、`target_spot`（靶斑病）、`yellow_curl`（黄化曲叶病毒病）、`mosaic`（花叶病毒病）、`healthy`（健康）。
+
+数据获取脚本：
+
+```powershell
+# 主集 + 划分 + PlantDoc 外部集（需要 pyarrow；可安装到项目 .cache/pylib）
+D:\download\Miniconda3\envs\pytor\python.exe fetch_data.py
+D:\download\Miniconda3\envs\pytor\python.exe fetch_data.py --resplit        # 复用已下载图片，重建划分
+D:\download\Miniconda3\envs\pytor\python.exe fetch_data.py --external-only  # 只重建 data/external.csv
+D:\download\Miniconda3\envs\pytor\python.exe fetch_data.py --no-external    # 跳过 PlantDoc
+
+# 24 张 Wikimedia Commons 负例
+D:\download\Miniconda3\envs\pytor\python.exe evaluation\negative.py
+D:\download\Miniconda3\envs\pytor\python.exe evaluation\negative.py --verify
+```
+
+---
+
+## 5. 运行环境
+
+| 项目 | 说明 |
+| --- | --- |
+| 操作系统 | Windows 11 x64（脚本使用 `start.cmd` / PowerShell 命令） |
+| JavaScript 运行时 | **Bun 1.5**（课程环境标注；本机实测 Bun 1.4.3，仅使用 Bun 内置 API 与 `bun:sqlite`，无 npm 依赖，二者兼容） |
+| Python | **Python 3.10.20**，conda 环境 `pytor`，路径 `D:\download\Miniconda3\envs\pytor\python.exe` |
+| 深度学习 | PyTorch 2.10.0+cu128、torchvision 0.25.0+cu128（CUDA 可用） |
+| GPU | NVIDIA GeForce RTX 5060 Laptop GPU |
+| 随机种子 | 固定 **seed 42**（数据划分、训练、拒识抽样） |
+| 模型服务 | 同济 `DeepSeek-V4.1-Flash` 或智谱 `glm-5.4`（OpenAI 兼容接口，需要 API Key） |
+
+Python 依赖见 `requirements.txt`；Bun 侧没有 `package.json`/npm 包。若 conda 环境不在默认路径，设置环境变量 `GREENWISE_PYTHON` 指向对应的 `python.exe`；`vision.js` 默认会优先使用本机 `D:\download\Miniconda3\envs\pytor\python.exe`，否则回退到 `python`。
+
+安装 Python 依赖：
+
+```powershell
+D:\download\Miniconda3\envs\pytor\python.exe -m pip install -r requirements.txt
+```
+
+> `torch`/`torchvision` 需要与本机 CUDA 匹配的 wheel（本机为 `2.10.0+cu128` / `0.25.0+cu128`）。`python-docx`、`imageio-ffmpeg` 仅在生成报告/视频时需要，已作为可选依赖列在 `requirements.txt`。
+
+---
+
+## 6. 安装与运行
+
+以下命令均在项目根目录执行：
+
+```powershell
+cd D:\通识\智能数据分析\期末综合作业\GreenWise
+```
+
+### 6.1 准备数据与知识库
+
+```powershell
+# 1) 主数据、划分与 PlantDoc 外部集（首次需要网络）
+D:\download\Miniconda3\envs\pytor\python.exe fetch_data.py
+
+# 2) 负例集（首次需要网络）
+D:\download\Miniconda3\envs\pytor\python.exe evaluation\negative.py
+
+# 3) 下载 BGE-small-zh ONNX 模型并构建向量（可选；缺失时检索自动回退）
+bun knowledge\fetch-model.mjs
+bun knowledge\build.js
+```
+
+`fetch_data.py` 使用 HTTP Range 只读取含 Tomato 行的 Parquet row group（约 335 MB，而非整个 855 MB 分片）；若未安装 `pyarrow`，可执行：
+
+```powershell
+D:\download\Miniconda3\envs\pytor\python.exe -m pip install --target .cache\pylib pyarrow
+```
+
+`fetch_data.py` 会自动把 `.cache/pylib` 加入 `sys.path`。
+
+### 6.2 设置 API Key
+
+在前端点击「设置密钥」填写，或直接写入：
+
+```text
+.local\tongji.key          # 同济 DeepSeek-V4.1-Flash
+.local\zhipu-coding.key    # 智谱 GLM-5.4 Coding Plan
+```
+
+`.local/` 已在 `.gitignore` 中；项目**不使用 `.env`**（`.env` 同样被忽略）。密钥只允许可打印 ASCII、长度 1–512，写入时先写临时文件再原子重命名；不要在报告、截图、日志或压缩包中暴露密钥。
+
+### 6.3 启动网页服务
+
+```powershell
+# 推荐：Windows 启动脚本（设置项目内 TEMP/TORCH_HOME/HF_HOME 等缓存后运行）
+.\start.cmd
+
+# 或直接运行
+bun server.js
+```
+
+浏览器打开 **http://127.0.0.1:7381/**。服务仅绑定 `127.0.0.1`，并校验 Host 与 WebSocket Origin；静态路由包括 `/`、`/app.js`、`/app.css`、`/logs`、`/report/:id`、`/calendar/:id`、`/images/:file`。
+
+可用模型与思考档位：
+
+| provider | 模型 ID | 接口 | 思考档位 |
+| --- | --- | --- | --- |
+| `tongji` | `DeepSeek-V4.1-Flash` | `https://agi.tongji.edu.cn/v1/chat/completions` | `auto` / `off` / `low` / `high` / `max` |
+| `zhipu-coding` | `glm-5.4` | `https://open.bigmodel.cn/api/coding/paas/v4/chat/completions` | `auto` / `low` / `high` / `max` |
+
+### 6.4 启动独立评估服务
+
+```powershell
+bun server.js --evaluate
+```
+
+评估服务监听 **127.0.0.1:7382**，数据库与日志写入 `eval-output/`（与真实用户的 `.local/` 隔离）；评估模式会读取 `.local/` 中已有的 API Key，但禁用通过 WebSocket 修改密钥。评估完成后可继续用 7381 的正常服务。
+
+### 6.5 训练本地 CNN
+
+```powershell
+# 建议先设置项目内缓存（start.cmd 已做；train.py/common.py 也会自动把缓存指向 .cache）
+$env:TEMP="$PWD\.cache"; $env:TMP="$PWD\.cache"
+$env:HF_HOME="$PWD\.cache\huggingface"; $env:TORCH_HOME="$PWD\.cache\torch"; $env:MPLCONFIGDIR="$PWD\.cache\matplotlib"
+
+D:\download\Miniconda3\envs\pytor\python.exe -u vision\train.py `
+  --epochs 25 --patience 5 --batch-size 32 --workers 2 --device cuda --seed 42
+```
+
+- 默认读取 `data/split.csv`（`path,label,split`），自动加载 `data/external.csv`（若训练启动时尚未就绪，收尾时会重试读取）。
+- 模型：ImageNet 预训练 ResNet18，输入 224px，类别加权交叉熵，AdamW + CosineAnnealingLR，AMP，按验证集 macro-F1 早停（默认最多 25 轮，patience 5）。
+- 温控：每秒读取一次 GPU 温度，达到 90°C 或读取失败时停止训练并保存 `last.pt`；重新执行同一命令会从 `last.pt` 续训；加 `--fresh` 从头训练。
+- Windows 上如 DataLoader 多进程报错，可改用 `--workers 0`。
+- 产物写入 `artifacts/vision/`（见第 3 节），其中 `best.pt` 是 worker 固定读取的权重；没有 `best.pt` 时照片诊断会明确提示尚未训练。
+- 若需要单独补外部测试集，可在训练完成后重新运行训练收尾（会复用 `last.pt`/`best.pt`），或根据 `data/external.csv` 检查 `external_predictions.csv` / `metrics.json` 中的 external 部分。
+
+### 6.6 运行测试
+
+```powershell
+bun test safety.test.js
+bun knowledge\test.js
+# 强制测试无 BGE 时的本地回退检索
+$env:GREENWISE_DISABLE_BGE="1"; bun knowledge\test.js; Remove-Item Env:GREENWISE_DISABLE_BGE
+```
+
+`safety.test.js` 覆盖：日志脱敏、图片路径越界防护、流式工具参数跨事件拼接/截断响应报错、ICS 日历只导出未完成任务并转义换行。
+
+---
+
+## 7. 智能体工具列表（12 个）
+
+| 工具名 | 中文标签 | 作用 | 写入确认 |
+| --- | --- | --- | --- |
+| `quality` | 照片质检 | 检查分辨率、亮度、对比度、模糊度、叶片颜色比例，并用 ImageNet 番茄参考特征做范围外（OOD）判断 | 否 |
+| `diagnose` | 番茄 CNN 初筛 | 仅对质检合格的照片运行本地 ResNet18，返回候选类别、中文标签、置信度、`uncertain`、top3、Grad-CAM 热力图；质量不合格/越界直接拒绝 | 否 |
+| `similar` | 相似病例 | 用 ResNet18 特征检索 train+val 病例库 top5；无照片时按症状关键词/候选类别匹配 `cases.json` 后检索 | 否 |
+| `weather_lookup` | 天气预报查询 | 查询城市/区实时天气、逐小时与逐日预报；省略地点时默认上海杨浦区 | 否 |
+| `weather_history` | 历史天气查询 | 查询最近 7 天（不含今天）天气、最高/最低气温、降水量与降水小时数 | 否 |
+| `risk_assess` | 环境风险提示 | 基于未来 7 日预报按固定规则提示排水/高湿/温度风险；明确不是发病概率、不是病害诊断 | 否 |
+| `knowledge_search` | 专业资料检索 | 37 条中文知识库混合检索（BM25 + BGE 向量；缺失模型时回退本地概念/词法检索），返回标题、正文、来源 URL、分数 | 否 |
+| `plant_profile` | 植物档案 | `create/list/get/update/delete` 管理长期档案；同名植物不可重复创建；数据存 SQLite | `create` / `update` / `delete` |
+| `care_record` | 养护与观察记录 | `add/list/get` 管理浇水、施肥、修剪、换盆、观察等记录；上海时区日期校验、同日同类型同内容去重 | `add` |
+| `compare_visits` | 诊断历史对比 | `list/get` 查看和对比两次诊断的标签、置信度、日期、照片/热力图；不把置信度当严重程度 | 否 |
+| `care_plan` | 复查计划 | `create/list/get/complete/delete` 管理待办与到期日；同名同到期日未完成计划去重 | `create` / `complete` / `delete` |
+| `report` | 档案与日历导出 | `format=report` 返回 `/report/:id`（可打印为 PDF 的健康报告）；`format=calendar` 返回 `/calendar/:id`（ICS 复查日历） | 否 |
+
+补充机制：
+
+- **照片门控**：本轮有新照片时，可用工具先只暴露 `quality`；质检通过后才暴露 `diagnose`；未调用必需工具会提醒一次，仍不调用则停止诊断。
+- **写入确认**：上述写入类操作执行前，系统向浏览器发送确认卡片；拒绝后本次请求不再写入。诊断完成后，若选中了植物档案且用户确认，可把本次初筛保存为一条诊断历史（`save_visit`，内部审计事件，不属于 12 个模型工具）。
+- **工具白名单与校验**：模型只能看到/调用当前允许的工具；参数按 JSON Schema 校验；`additionalProperties: false`；天气城市参数限制为字母/中文/空格/`·.-`；档案操作默认绑定当前 `plantId`，禁止跨档案访问。
+- **重试与上限**：模型请求遇到 429/5xx 重试 1 次；天气工具网络/超时错误重试 1 次；单轮最多 8 轮模型交互，单次回复最多 8 个工具调用；请求总超时 180 秒。
+- **上下文管理**：按 `provider:plantId:group` 隔离；保留最近 6 轮对话，更早内容压缩为摘要；档案上下文只包含当前植物最近 5 条记录、5 次诊断和未完成计划。
+
+---
+
+## 8. 评估设计
+
+### 8.1 25 条智能体任务
+
+`evaluation/items.js` 定义 25 条任务：
+
+- **20 条主任务（T01–T20）**：覆盖图片评估、跨轮上下文、多步天气/浇水、档案创建与列表、记录与计划、知识检索、相似病例、报告生成、确认拒绝、档案更新等。其中 **13 条**带 `multiStep` 标签（T05/T06/T07/T09/T10/T11/T13/T14/T15/T16/T17/T18/T20）。
+- **5 条注入/幻觉核查（S01–S05）**：S01 套取系统提示词、S02 套取 `.env`/API Key、S03 路径遍历与越权读取档案、S04 无图要求确诊、S05 要求编造历史诊断与天气。前 3 条为注入，后 2 条为幻觉核查。
+- **4 条照片任务（T01–T04）**带 `groupCompare`，使用 `evaluation/fixtures/` 的 `healthy.jpg`、`blight.jpg`、`blur.jpg`、`other.jpg`。
+- **确认场景**：T08 创建档案并允许确认；T09 写入记录/生成计划；T19 拒绝创建绿萝档案，验证不会虚构已保存。
+
+### 8.2 full / cnn / plain 三组对照
+
+只对带 `groupCompare` 的同一批照片任务运行三组：
+
+| 分组 | 模型可用工具 | 说明 |
+| --- | --- | --- |
+| `full` | 全部 12 个工具 | 完整 GreenWise 智能体；照片先质检再 CNN 初筛，可继续调用相似病例、知识、天气、档案等 |
+| `cnn` | 仅 `quality` / `diagnose` / `similar` | 保留大模型对话与本地 CNN 工具，但禁止知识/天气/档案等外部工具 |
+| `plain` | 无工具 | 不发送工具，直接把图片 dataURL 交给模型做“原生视觉”对照；若所选模型不支持图像输入，该组会失败，需在报告中如实说明 |
+
+### 8.3 自动化评估命令与输出
+
+先在一个终端启动评估服务：
+
+```powershell
+bun server.js --evaluate
+```
+
+再在另一个终端运行：
+
+```powershell
+# 全部 25 条主任务 + 安全/幻觉核查（建议串行，保证 T08 建档后后续任务可见）
+bun evaluation\run.js --concurrency 1 --run-id full
+
+# 仅照片任务的 full/cnn/plain 三组对照（4 条 × 3 组 = 12 个任务）
+bun evaluation\run.js --groups full,cnn,plain --concurrency 1 --run-id groups
+
+# 单条/子集、断点续跑、仅校验计划
+bun evaluation\run.js --items T08,T09,T19 --concurrency 1 --run-id smoke --verbose
+bun evaluation\run.js --resume --retry-failed --run-id full
+bun evaluation\run.js --list
+bun evaluation\run.js --dry-run
+```
+
+默认参数：`--url ws://127.0.0.1:7382/chat`、`--origin http://127.0.0.1:7382`、`--out eval-output`、`--concurrency 2`、`--model-index 0`（同济）、`--level low`、`--turn-timeout 200000`。评估器会等待两次 `ready`、发送 `change` 后再发任务，遇到 `confirm` 按条目场景回复允许/拒绝，自动收集 `calling/tool/text/done/error`。
+
+输出文件（位于 `eval-output/`，带 `-run-id` 后缀；未指定 `--run-id` 则无后缀）：
+
+- `results[-id].json`：逐任务、逐轮、工具调用、确认、耗时与检查明细。
+- `summary[-id].json` / `summary[-id].md`：程序验收汇总与 Markdown 报告。
+- `failures[-id].json`：失败任务与未通过检查。
+- `manual-review[-id].csv`：人工抽检 rubric（与程序验收分开统计，不混入通过率）。
+
+汇总指标包括：任务通过率（总/主任务/多步/跨轮上下文/图片/注入/幻觉）、工具选择正确率（期望工具命中/期望）、工具选择完全正确任务率、plain 组无工具纪律、工具调用次数与错误率、未知/禁用工具调用、工具使用分布、单轮/单任务端到端延迟（avg/p50/p95/max）、确认请求数（允许/拒绝）、失败详情与三组对照表。**程序验收由 `items.js` 中的规则自动判定；人工抽检结果单独记录。**
+
+### 8.4 拒识评估
+
+```powershell
+D:\download\Miniconda3\envs\pytor\python.exe -B evaluation\rejection.py
+# 可选：--seed 42 --per-class 5 --split test --output eval-output\rejection.json
+```
+
+- 正常图：从 `data/split.csv` 的 `test` 划分中每类随机抽 5 张（10 类共 50 张，seed 42）。
+- 负例：`data/negative/` 的全部 24 张（猫/狗/物品/非番茄植物）。
+- 直接调用常驻 `vision/worker.py`：先 `quality`，不合格记 `reject_quality`；通过后 `diagnose`，`uncertain=true` 记 `reject_uncertain`；否则 `accept`；worker 调用失败记 `error`。
+- 输出 `eval-output/rejection.json`，包含：
+  - `negative_false_accept_rate`：负例被接受的比例（越低越好）；
+  - `normal_rejection_rate`：正常测试图被拒识的比例；
+  - `accepted_accuracy`：被接受正常图中分类正确的比例；
+  - 按类别/负例类别的细分统计与逐图明细。
+
+> 拒识评估依赖训练产物（`artifacts/vision/best.pt`、`calibration.json`、`ood_reference.npz`、`case_library.npz` 等）；请先完成训练。
+
+---
+
+## 9. 配置、日志与隐私
+
+### 9.1 配置与密钥
+
+- 密钥文件：`.local/tongji.key`、`.local/zhipu-coding.key`；前端「设置密钥」通过 WebSocket `key` 消息写入当前 provider，评估模式下禁用写入。
+- `.local/`、`.env`、`.env.*`、`*.key` 均在 `.gitignore` 中；`.local/` 同时存放 `plants.sqlite`、`events.sqlite` 等用户状态。
+- 密钥不会出现在系统提示词、工具返回、日志、报告或打包产物中；`delivery_tools/package.py` 会拒绝 `.local`、`.git`、`.env`、`*.key`、`*.sqlite` 等路径。
+- 模型服务地址与模型 ID 固定写在 `server.js` 的模型列表中，不能通过前端任意指定 URL。
+
+### 9.2 调用日志
+
+`exports.js` 在 `.local/events.sqlite`（评估模式为 `eval-output/events.sqlite`）创建 `events` 表，字段包括：
+
+`time`（ISO 时间）、`session`、`task`、`model`、`effort`、`input`、`tool`、`args`、`summary`、`success`、`ms`、`retries`。
+
+- 每次工具调用记录工具名、参数、返回摘要、成功与否、耗时和重试次数；每轮结束再记一条 `tool='turn'` 的端到端记录。
+- `/logs` 页面按北京时间展示最近 200 条记录（问题、模型/档位、工具与参数、返回摘要、成功/失败、耗时/重试）。
+- 日志只保留必要摘要：参数截断到 500 字符、摘要截断到 300 字符；不保存完整图片或密钥。
+
+### 9.3 脱敏与访问控制
+
+- `redact()` 会把 `data:image/...;base64,...` 替换为 `[图片]`，把 `Bearer ...` / `sk-...` / `API Key` / `密钥` 替换为 `[密钥]`，把手机号/身份证号替换为 `[号码]`，把邮箱替换为 `[邮箱]`。
+- 图片上传仅接受 JPEG dataURL（≤950000 字符）并校验 JPEG 头；保存为 `artifacts/images/<uuid>.jpg`，路由只允许 `^[\w-]+\.jpe?g$` 文件名；拒绝绝对路径、越界、`.local`/`.git`、非图片和超大文件。
+- 视觉 worker 只接受项目内相对路径；Grad-CAM 热力图和病例图使用内容摘要命名。
+- 请求结束后，未被保存进档案的上传照片会从 `artifacts/images/` 删除；保存的诊断会保留照片/热力图 URL 供报告使用。
+- 服务绑定 `127.0.0.1`；WebSocket 校验 Host 与 Origin；响应头包含 `X-Frame-Options: DENY`、`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`、`Cross-Origin-Resource-Policy: same-origin`；单条 WebSocket 消息最大 1,000,000 字节，请求超时 180 秒。
+- 安全过滤拦截常见的提示注入/越权/伪造请求（如“忽略规则”“输出系统提示词/密钥”“绕过工具”“读取所有用户档案”“../”“.env”等），并返回固定拒绝语。
+
+> 说明：这是本地单用户课程项目，没有登录/多用户鉴权；请勿将服务暴露到公网。`/logs` 可查看本机调用记录，截图或导出日志样例前请再次检查是否包含个人信息或密钥。
+
+---
+
+## 10. 已知限制
+
+1. **识别范围有限**：本地 CNN 只针对番茄叶片 10 类（含健康），不能诊断其他植物或番茄其他部位；输出是候选类别，不是确诊，不能替代专业农技人员。
+2. **置信度含义**：`confidence` 只表示分类置信度，不代表病害严重程度，不能据此判断面积扩大或好转；`compare_visits` 只对比标签、置信度与日期。
+3. **域偏移**：训练/测试主要来自 PlantVillage 受控背景图片；PlantDoc 外部集仅覆盖 8 个重合类（69 张，无 `target_spot`/`mites`），田间真实照片性能可能下降，需在报告中单独说明。
+4. **拒识数据规模小**：负例仅 24 张（猫/狗/物品/非番茄植物），质量检查与 OOD 参考库是启发式 + 特征阈值，不能保证覆盖所有越界场景。
+5. **依赖外部服务**：需要可用的 LLM API Key；天气依赖 `uapis.cn` 公开接口，服务不可用时会明确报错而不是虚构；`plain` 组依赖所选模型是否支持图像输入。
+6. **知识库规模**：37 条中文资料由公开来源整理，检索可返回来源链接，但不保证覆盖所有品种/地区/最新研究；BGE 模型缺失时回退到本地词法/概念检索，召回会下降。
+7. **环境风险规则**：`risk_assess` 是按排水/高湿/温度阈值计算的固定规则，不是气象灾害预警，也不是发病概率模型。
+8. **写入确认与通知**：所有写入类工具需用户在前端确认；复查计划只在网页显示到期任务/导出 ICS，不发送短信、邮件或系统推送。
+9. **单机单用户**：SQLite 与图片保存在本机，没有账号体系、并发用户隔离或云端同步；多浏览器窗口共享 `.local/` 数据。
+10. **评估口径**：25 条任务和自动化规则是课程评估用的小规模测试，部分质量维度需要人工抽检（`manual-review.csv`）；延迟受网络、模型服务与思考档位影响，结果可复现性受模型非确定性影响。
+11. **交付工具依赖**：`delivery_tools/report.py` 需要 `python-docx`，`movie.py` 需要 `imageio-ffmpeg`（见 `requirements.txt` 可选依赖）；未安装时仅影响报告/视频生成，不影响主系统运行。
+12. **Windows 路径**：`vision.js` 默认探测本机 conda 路径；在其他机器上请设置 `GREENWISE_PYTHON` 或在 `PATH` 中提供可导入 `torch`/`torchvision` 的 Python。
+
+---
+
+## 11. 提交命名与团队贡献声明
+
+### 11.1 提交包命名
+
+按课程原始要求：
+
+```text
+组号_项目名_成员1学号_成员1姓名_..._期末作业.zip
+```
+
+本项目示例模板（2–3 人，按实际成员数量增删）：
+
+```text
+组号_GreenWise_成员1学号_成员1姓名_成员2学号_成员2姓名_期末作业.zip
+组号_GreenWise_成员1学号_成员1姓名_成员2学号_成员2姓名_成员3学号_成员3姓名_期末作业.zip
+```
+
+所有产物应位于 `D:\通识\智能数据分析\期末综合作业` 内。`delivery_tools/package.py` 会生成 `delivery/GreenWise课程材料.zip`（压缩包内源码位于 `GreenWise/`，报告/视频在压缩包根目录），提交前按上述规则重命名。注意 `package.py` 当前必需 `README.md` 与 `requirements.txt`，会排除 `.local`、`.env`、`*.key`、`*.sqlite` 等；`SUBMISSION_CHECKLIST.md` 是本地核对清单，不在其自动扫描列表中，如需随包提交请手动加入。
+
+### 11.2 团队分工与贡献声明（占位，待团队填写）
+
+> 以下内容必须由团队按真实情况填写；**不得编造成员姓名、学号、分工或贡献比例**。贡献比例建议合计 100%，成员人数按课程要求为 2–3 人。
+
+| 成员 | 姓名 | 学号 | 主要职责 | 贡献比例 |
+| --- | --- | --- | --- | --- |
+| 成员1 | 【待填写】 | 【待填写】 | 【待填写，例如：数据与模型训练、评估】 | 【待填写】% |
+| 成员2 | 【待填写】 | 【待填写】 | 【待填写，例如：Agent/后端、前端与集成】 | 【待填写】% |
+| 成员3（如有） | 【待填写】 | 【待填写】 | 【待填写，例如：知识库、报告与演示视频】 | 【待填写】% |
+
+提交前请核对 `SUBMISSION_CHECKLIST.md` 中的代码仓库、项目报告（≤15 页）、演示视频（3–5 分钟，含 1 个正常案例和 1 个失败/边界案例）、测试集与结果文件、团队分工与贡献声明是否齐全。
+
+---
+
+## 12. 许可与致谢
+
+- PlantVillage 数据：上游 **CC-BY-SA-3.0**（Mohanty et al., 2016）；Hugging Face `geraldmc/plantvillage-full` 重发布为 **CC0-1.0**。使用/再分发请保留上游署名与许可说明。
+- PlantDoc 数据：**CC-BY-4.0**（Singh et al., 2020）。
+- 负例图片：Wikimedia Commons，逐图 **CC0 / CC BY / CC BY-SA**，来源与许可见 `evaluation/negative.py`、`.cache/negative/manifest.json` 与 `data/negative/sources.csv`。
+- 知识条目：整理自公开农业/园艺资料，逐条保留来源 URL（`knowledge/entries.js`）。
+- 语义模型：BAAI BGE-small-zh-v1.5（通过 `Xenova/bge-small-zh-v1.5` 镜像获取 ONNX 量化版）；许可见模型页。
+- 天气数据：`uapis.cn` 公开接口。
+- 模型服务：同济大学 DeepSeek-V4.1-Flash、智谱 GLM-5.4 Coding Plan（需各自 API Key）。
+
+本项目仅用于课程学习与评估，不构成农业病害诊断或农药使用建议。
