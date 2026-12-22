@@ -859,10 +859,14 @@ function evaluateJob(item, group, result) {
     const names = e.anyOf || (e.name ? [e.name] : []);
     return names.includes('plant_profile') && /create|upsert/i.test(String(e.action || ''));
   });
+  const plantDependent = ['care_record', 'compare_visits', 'care_plan', 'report'];
   const needsExistingPlant = expectedEntries.some((e) => {
     const names = e.anyOf || (e.name ? [e.name] : []);
-    if (names.some((n) => ['care_record', 'compare_visits', 'care_plan', 'report'].includes(n))) return true;
-    return names.includes('plant_profile') && e.action && /update|delete/i.test(String(e.action));
+    if (!names.length) return false;
+    return names.every((n) =>
+      plantDependent.includes(n) ||
+      (n === 'plant_profile' && e.action && /update|delete/i.test(String(e.action)))
+    );
   });
   if (item.plant && !expectsCreate && needsExistingPlant) {
     add(

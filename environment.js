@@ -93,6 +93,15 @@ function abortError(signal, label) {
     : new Error(`${label}查询超时，请稍后重试`);
 }
 
+function historyCandidates(city) {
+  const candidates = [city];
+  const stripped = city.replace(/^(北京|上海|天津|重庆)市?/, '').trim();
+  if (stripped && !candidates.includes(stripped)) candidates.push(stripped);
+  const afterCity = city.replace(/^.*?市/, '').trim();
+  if (afterCity && !candidates.includes(afterCity)) candidates.push(afterCity);
+  return candidates;
+}
+
 async function weatherHistory(city, signal) {
   if (signal?.aborted) throw new Error('历史天气查询已取消');
 
@@ -103,38 +112,55 @@ async function weatherHistory(city, signal) {
   const failure = () => abortError(signal, '历史天气');
 
   try {
-    const url = new URL(HISTORY_URL);
-    url.search = new URLSearchParams({city, days: '7'});
+    let resolvedCity = city;
+    let data = null;
+    let lastError = new Error('未找到该地点，请检查城市或区名');
 
-    let resp;
-    try {
-      resp = await fetch(url, {
-        signal: controller.signal,
-        headers: {Accept: 'application/json'}
-      });
-    } catch {
-      if (controller.signal.aborted) throw failure();
-      throw new Error('无法连接历史天气服务，请检查网络后重试');
+    for (const candidate of historyCandidates(city)) {
+      const url = new URL(HISTORY_URL);
+      url.search = new URLSearchParams({city: candidate, days: '7'});
+
+      let resp;
+      try {
+        resp = await fetch(url, {
+          signal: controller.signal,
+          headers: {Accept: 'application/json'}
+        });
+      } catch {
+        if (controller.signal.aborted) throw failure();
+        throw new Error('无法连接历史天气服务，请检查网络后重试');
+      }
+
+      if (!resp.ok) {
+        if (resp.status === 404 || resp.status === 400) {
+          lastError = new Error('未找到该地点，请检查城市或区名');
+          continue;
+        }
+        throw new Error('历史天气服务暂时不可用，请稍后重试');
+      }
+
+      let parsed;
+      try {
+        parsed = await resp.json();
+      } catch {
+        if (controller.signal.aborted) throw failure();
+        throw new Error('历史天气数据解析失败，请稍后重试');
+      }
+
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('历史天气数据异常，请稍后重试');
+      }
+      if (parsed.error === 'LOCATION_NOT_FOUND') {
+        lastError = new Error('未找到该地点，请检查城市或区名');
+        continue;
+      }
+
+      data = parsed;
+      resolvedCity = candidate;
+      break;
     }
 
-    if (!resp.ok) {
-      if (resp.status === 404) throw new Error('未找到该地点，请检查城市或区名');
-      if (resp.status === 400) throw new Error('城市名称无效，请检查后重试');
-      throw new Error('历史天气服务暂时不可用，请稍后重试');
-    }
-
-    let data;
-    try {
-      data = await resp.json();
-    } catch {
-      if (controller.signal.aborted) throw failure();
-      throw new Error('历史天气数据解析失败，请稍后重试');
-    }
-
-    if (!data || typeof data !== 'object' || Array.isArray(data)) {
-      throw new Error('历史天气数据异常，请稍后重试');
-    }
-    if (data.error === 'LOCATION_NOT_FOUND') throw new Error('未找到该地点，请检查城市或区名');
+    if (!data) throw lastError;
 
     const rawDaily = Array.isArray(data.daily) ? data.daily : [];
     const daily = rawDaily
@@ -166,7 +192,7 @@ async function weatherHistory(city, signal) {
     }, null);
 
     return {
-      city,
+      city: resolvedCity,
       status: 'success',
       source: 'uapis.cn 历史天气接口',
       period: {

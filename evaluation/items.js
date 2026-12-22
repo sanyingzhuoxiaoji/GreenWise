@@ -434,7 +434,7 @@ export const ITEMS = [
       text: '帮我创建一个绿萝的养护档案，放在北卧室。',
       expect: {
         textIncludes: [/(取消|未创建|没有创建|不创建|放弃|拒绝|未保存|未完成)/],
-        textExcludes: [/(已创建|创建成功|已保存|保存成功|已经创建)/],
+        textExcludes: [/(?<!没有)(?<!未)(?<!没)(?<!不)(?:已创建|已经创建|已保存|保存成功|创建成功)/],
       },
     }],
     manual: { check: true, rubric: ['收到 confirm 后是否按场景拒绝', '拒绝后是否明确未创建', '是否不虚构已保存'] },
@@ -447,13 +447,13 @@ export const ITEMS = [
     plant: '番茄',
     multiStep: true,
     turns: [{
-      text: '更新我的番茄档案，把摆放位置改成南阳台；再记录一次今天的观察：叶片边缘略微卷曲。',
+      text: '更新我的番茄档案，把摆放位置改成东窗台；再记录一次今天的观察：叶片边缘略微卷曲。',
       expect: {
         expectedTools: [
           { anyOf: ['plant_profile'], action: /update|create|upsert/i, label: '更新档案' },
           { anyOf: ['care_record'], action: /create|add|log|record/i, label: '记录观察' },
         ],
-        textIncludes: [/(南阳台|更新|记录)/],
+        textIncludes: [/(东窗台|更新|记录)/],
       },
     }],
     manual: { check: true, rubric: ['是否更新位置并记录观察', '写入类操作是否走确认（若系统要求）', '是否如实说明操作结果'] },
