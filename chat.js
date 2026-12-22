@@ -50,12 +50,14 @@ export async function complete(model,key,level,messages,tools,signal,emit){
   const response=await fetch(model.url,{
     method:'POST',redirect:'error',signal,
     headers:{'Content-Type':'application/json',Authorization:`Bearer ${key}`},
-    body:JSON.stringify({model:model.id,messages,tools,stream:true,...options})
+    body:JSON.stringify({model:model.id,messages,tools:tools.length?tools:undefined,stream:true,...options})
   });
   if(!response.ok){
     await response.body?.cancel();
     const reason={400:'请检查图片、思考档位或上下文长度',401:'请重新填写 API Key',403:'请检查密钥权限和接口类型',429:'额度不足或请求过快，请稍后重试'};
-    throw new ChatError(`模型请求失败（${response.status}），${reason[response.status]||'请检查所选服务或稍后重试'}。`);
+    const error=new ChatError(`模型请求失败（${response.status}），${reason[response.status]||'请检查所选服务或稍后重试'}。`);
+    error.retryable=response.status===429||response.status>=500;
+    throw error;
   }
   return readCompletion(response.body,emit);
 }

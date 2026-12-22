@@ -1,0 +1,122 @@
+// 知识库检索针对性功能测试。
+// 运行: bun knowledge/test.js
+// 回退算法测试: GREENWISE_DISABLE_BGE=1 bun knowledge/test.js
+import { search, getSearchInfo } from './search.js';
+import { entries, LABEL_NAMES } from './entries.js';
+
+let passed = 0;
+const failures = [];
+
+function check(name, condition, detail = '') {
+  if (condition) {
+    passed++;
+    console.log(`ok   ${name}`);
+  } else {
+    failures.push(`${name}${detail ? ` — ${detail}` : ''}`);
+    console.log(`FAIL ${name}${detail ? ` — ${detail}` : ''}`);
+  }
+}
+
+function titles(results) {
+  return results.map(r => r.title).join(' | ');
+}
+
+function hasMatch(results, regex, topN = 5) {
+  return results.slice(0, topN).some(r => regex.test(r.title));
+}
+
+// 1. 知识库完整性
+check('条目数不少于 25', entries.length >= 25, `实际 ${entries.length}`);
+check('覆盖全部十类 label', Object.keys(LABEL_NAMES).every(l => entries.some(e => e.labels.includes(l))));
+check('所有条目有 http(s) 原文链接', entries.every(e => /^https?:\/\//.test(e.url)));
+
+// 2. 返回契约
+const contractQueries = [
+  '番茄叶片上有同心轮纹的黑斑',
+  '多肉多久浇一次水',
+  '绿萝冬天叶子发黄怎么办',
+  '龟背竹烂根',
+  '喷了农药几天能摘番茄',
+  '病斑出现后几天复查'
+];
+for (const q of contractQueries) {
+  const r = await search(q);
+  check(`返回 3~5 条: ${q}`, r.length >= 3 && r.length <= 5, `实际 ${r.length}`);
+  check(
+    `字段完整: ${q}`,
+    r.every(x => typeof x.title === 'string' && typeof x.text === 'string' &&
+      typeof x.url === 'string' && /^https?:\/\//.test(x.url) &&
+      typeof x.score === 'number' && Number.isFinite(x.score))
+  );
+  check(
+    `分数降序: ${q}`,
+    r.every((x, i) => i === 0 || r[i - 1].score >= x.score),
+    r.map(x => x.score).join(',')
+  );
+}
+
+// 3. 典型问题相关性
+const relevance = [
+  ['番茄叶片上有同心轮纹的黑斑，边缘发黄', /早疫/, 3],
+  ['番茄叶子背面长白霉，茎发黑腐烂，最近降温下雨', /晚疫|叶霉|寒潮/, 3],
+  ['番茄叶背有灰色霉层，正面黄斑', /叶霉/, 2],
+  ['番茄叶子上有2-3毫米灰白中心小黑点的圆斑', /斑枯/, 3],
+  ['番茄果实上有小突起斑点，叶片水渍状褐斑有黄晕', /细菌性斑点/, 3],
+  ['番茄上部新叶发黄变小向上卷曲，植株矮', /黄化曲叶/, 3],
+  ['番茄叶片黄绿相间斑驳皱缩', /花叶/, 3],
+  ['番茄叶子出现很多小白点，叶背有红蜘蛛', /叶螨/, 2],
+  ['番茄叶片高温高湿出现带轮纹的靶心状病斑', /靶斑|叶斑/, 5],
+  ['多肉多久浇一次水', /多肉/, 2],
+  ['绿萝冬天叶子发黄怎么办', /绿萝/, 2],
+  ['龟背竹叶子下垂烂根怎么救', /龟背竹/, 2],
+  ['喷了农药几天能摘番茄', /安全间隔期/, 1],
+  ['病斑出现后几天复查', /复查/, 3],
+  ['寒潮来了番茄大棚怎么防病', /寒潮|晚疫/, 2],
+  ['番茄怎么预防病虫害', /预防/, 3],
+  ['绿萝和龟背竹的汁液有毒吗', /汁液安全|有毒/, 2]
+];
+for (const [q, re, n] of relevance) {
+  const r = await search(q);
+  check(`相关性(${n}): ${q}`, hasMatch(r, re, n), titles(r));
+}
+
+// 4. 十类 label 检索
+const labelExpect = {
+  bacterial_spot: /细菌性斑点/,
+  early_blight: /早疫/,
+  late_blight: /晚疫/,
+  leaf_mold: /叶霉/,
+  septoria: /斑枯/,
+  mites: /叶螨/,
+  target_spot: /靶斑/,
+  yellow_curl: /黄化曲叶/,
+  mosaic: /花叶/,
+  healthy: /健康|多肉|绿萝|龟背竹|番茄/
+};
+for (const [label, re] of Object.entries(labelExpect)) {
+  const r = await search('', label);
+  check(`label=${label} 返回 3~5 条`, r.length >= 3 && r.length <= 5);
+  check(`label=${label} 命中相关条目`, hasMatch(r, re, 3), titles(r));
+}
+
+// 5. label 加权：同一问题指定 label 后，对应条目应进入前 3
+const labelBoost = await search('叶片上有斑点', 'early_blight');
+check('label 加权进入前 3', hasMatch(labelBoost, /早疫/, 3), titles(labelBoost));
+
+// 6. 空查询
+const empty = await search('');
+check('空查询返回空数组', Array.isArray(empty) && empty.length === 0);
+
+// 7. 延迟
+const t0 = performance.now();
+await search('番茄叶子发黄卷曲是什么原因');
+const elapsed = performance.now() - t0;
+console.log(`info: backend=${getSearchInfo().semanticBackend}, entries=${entries.length}, lastQueryMs=${elapsed.toFixed(0)}`);
+check('单次检索延迟 < 10s', elapsed < 10000, `${elapsed.toFixed(0)}ms`);
+
+console.log(`\n${passed} passed, ${failures.length} failed`);
+if (failures.length) {
+  console.log('Failures:');
+  for (const f of failures) console.log(' -', f);
+  process.exit(1);
+}

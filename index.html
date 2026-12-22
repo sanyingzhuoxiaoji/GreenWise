@@ -1,148 +1,116 @@
-<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>GreenWise · 植物养护助手</title>
-<style>
-*{box-sizing:border-box}body{margin:0;background:#fafbf6;color:#203c30;font:16px/1.75 'Microsoft YaHei',sans-serif;display:flex;flex-direction:column;height:100dvh;--green:#19593e;--muted:#566b5d}::selection{background:#cfe8b9}button,textarea{font:inherit;color:inherit}button{cursor:pointer;background:none;border:0;padding:0}button:disabled{cursor:default;opacity:.55}:focus-visible{outline:2px solid #518052;outline-offset:3px}header,nav,footer,form,.row{display:flex;align-items:center}header{padding:16px 5%;gap:12px;border-bottom:1px solid #dfe5da}header strong{font: bold 24px Georgia;color:var(--green)}header span{margin-left:auto;color:var(--muted);font-size:13px}header span:before{content:'';display:inline-block;width:7px;height:7px;margin-right:7px;border-radius:100%;background:#bb8441}header span.ok:before{background:#498652}#reset{font-size:14px;padding:4px 13px;border:1px solid #cbd7c9;border-radius:20px}main{overflow:auto;flex:1;scrollbar-color:#c2d2c2 transparent;display:flex;flex-direction:column}article,footer{width:min(740px,91%);margin-inline:auto}article{margin-block:auto;padding:30px 0}#intro{text-align:center}h1{font:600 clamp(26px,4vw,38px)/1.4 'SimSun',serif;margin:12px 0}p{color:var(--muted);margin:8px 0 26px;font-size:15px}nav{align-items:stretch;justify-content:center;flex-wrap:wrap;gap:10px}nav button{border:1px solid #d5ded1;border-radius:24px;padding:9px 16px;font-size:14px;background:#fff}nav button:hover,#reset:hover,#attach:hover{background:#e5efdf}footer{flex-direction:column;padding:10px 0 16px}form{width:100%;display:block;padding:14px 16px;background:white;border:1px solid #c8d6c6;border-radius:20px;box-shadow:0 6px 18px #244e3010}form:focus-within{border-color:#58926d}textarea{display:block;border:0;resize:none;width:100%;outline:none!important;caret-color:var(--green)}textarea::placeholder{color:#6a786d}.row{justify-content:space-between;gap:8px}#go{background:var(--green);color:white;border-radius:50%;width:42px;height:42px;display:grid;place-items:center;font-size:22px}#go:hover{background:#277651}#attach{display:flex;gap:7px;align-items:center;font-size:14px;border-radius:12px;padding:5px 8px}small{color:var(--muted);font-size:12px;margin-top:9px;text-align:center}#preview img{width:64px;height:64px;object-fit:cover;border-radius:10px;vertical-align:middle;margin:0 12px 10px 0}.user{background:#e1eddb;padding:11px 18px;border-radius:17px 17px 3px 17px;width:fit-content;max-width:86%;margin:10px 0 24px auto}.user img{display:block;max-width:200px;max-height:180px;border-radius:10px;margin-bottom:7px}.user,.answer{white-space:pre-wrap;overflow-wrap:anywhere}.answer{margin:8px 0 28px}summary{cursor:pointer;font-size:14px;color:#3b644d}details{margin:7px 0;padding:8px 12px;border:1px solid #dce5d7;border-radius:10px}pre{white-space:pre-wrap;font:14px/1.7 monospace;overflow-wrap:anywhere}.agent{font:bold 18px Georgia;color:var(--green)}.timing{color:var(--muted);margin-left:12px;font:13px sans-serif}.error{color:#a23a32}#thread:not(:empty){padding-bottom:14px}article:has(#intro[hidden]){margin-block:0 auto}@media(max-width:540px){header{gap:7px;padding:13px 4%}header strong{font-size:19px}header span{font-size:12px}#reset{padding:4px 9px;font-size:13px}#botanic{height:92px}nav{gap:7px}nav button{padding:6px 12px}p{font-size:14px}footer{padding-bottom:8px}article{padding:12px 0}textarea{height:58px}}
-header{flex-wrap:wrap}
-.settings{display:flex;align-items:center;gap:16px;min-width:0;margin-left:12px}
-.settings label{display:flex;align-items:center;gap:6px;min-width:0;font-size:13px;color:var(--muted);white-space:nowrap}
-select{background:#fff;border:1px solid #ccd8c8;color:var(--green);padding:7px 9px;border-radius:8px;font:inherit;font-size:14px;min-width:0;max-width:28vw;cursor:pointer}
-select:disabled{cursor:default;background:#f2f5ef}
-pre{max-height:230px;overflow:auto}
-@media(max-width:900px){.settings{order:5;width:100%;margin:0;gap:10px}.settings label:first-child{flex:1}select{max-width:100%;width:100%}.settings label:last-child{flex-shrink:0}}
-#keys,dialog button{border:1px solid #bccdbd;border-radius:9px;padding:6px 12px;font-size:14px}
-#keys,#save{color:white;background:var(--green)}
-#keys.configured{color:var(--green);background:transparent}
-dialog{width:min(430px,92vw);border:1px solid #ccd8c8;padding:24px;border-radius:18px;color:inherit;background:#fafbf6}
-dialog::backdrop{background:#122e2466}
-dialog h2{font-size:20px;margin:0}
-dialog p{font-size:14px;margin-bottom:12px}
-dialog input{width:100%;font-size:16px;background:white;border:1px solid #bbcdbb;border-radius:8px;padding:10px}
-dialog .row{margin-top:20px;justify-content:flex-end}
-#forget{margin-right:auto;color:#973428}
-#keyError{color:#973428;font-size:14px}
-@media(max-width:600px){header{gap:5px}header strong{font-size:17px}header svg{width:22px}#keys,#reset{font-size:12px;padding:5px 7px}header span{font-size:11px}.settings{gap:8px;margin-top:5px}.settings select{padding:6px 2px;font-size:13px}}
-</style>
-<header><svg width="30" height="32" viewBox="0 0 32 32" aria-hidden="true"><path fill="#19593e" d="M15 28C-2 26 2 10 2 10q15 2 13 18M16 21Q12 3 30 2q2 17-14 19"/><path d="M16 31Q14 17 25 8" fill="none" stroke="#91b980" stroke-width="2"/></svg><strong>GreenWise</strong>
-<div class="settings"><label>模型<select id="model" disabled><option>读取中…</option></select></label><label>思考强度<select id="level" disabled><option>读取中…</option></select></label></div>
-<span id="status" role="status"></span><button id="keys" disabled>设置密钥</button><button id="reset">新对话</button></header>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#f6f7f2">
+<title>GreenWise · 植物养护助手</title>
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<div id="app">
+<header>
+  <button type="button" id="menu" class="icon-btn" aria-label="打开植物档案" aria-controls="library" aria-expanded="false">
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+  </button>
+  <div class="brand">
+    <svg width="28" height="30" viewBox="0 0 32 32" aria-hidden="true"><path fill="#1c5a40" d="M15 28C-2 26 2 10 2 10q15 2 13 18M16 21Q12 3 30 2q2 17-14 19"/><path d="M16 31Q14 17 25 8" fill="none" stroke="#91b980" stroke-width="2"/></svg>
+    <strong>GreenWise</strong>
+  </div>
+  <div class="settings">
+    <label>模型<select id="model" disabled aria-label="选择模型"><option>读取中…</option></select></label>
+    <label>思考<select id="level" disabled aria-label="选择思考强度"><option>读取中…</option></select></label>
+  </div>
+  <div class="header-actions">
+    <a class="hdr-link" href="/logs" target="_blank" rel="noopener">调用日志</a>
+    <span id="status" role="status" aria-live="polite">连接中</span>
+    <button type="button" id="keys" class="btn-ghost" disabled>设置密钥</button>
+    <button type="button" id="reset" class="btn-ghost">新对话</button>
+  </div>
+</header>
+
+<aside id="library" aria-label="植物档案">
+  <div class="lib-head">
+    <h2>植物档案</h2>
+    <button type="button" id="newPlant" class="mini-btn" disabled>＋ 新建</button>
+  </div>
+  <div id="vision" class="vision" data-state="unknown"><span class="vision-dot"></span><span id="visionText">视觉状态读取中…</span></div>
+  <div id="plants" class="plants" aria-label="档案列表">
+    <div class="empty">正在读取植物档案…</div>
+  </div>
+  <section class="lib-section" aria-labelledby="dueTitle">
+    <h3 id="dueTitle">到期任务</h3>
+    <div id="due" class="due-list"><div class="empty">暂无到期任务</div></div>
+  </section>
+  <section class="lib-section" aria-labelledby="quickTitle">
+    <h3 id="quickTitle">快速开始</h3>
+    <div id="libExamples" class="lib-examples">
+      <button type="button" data-prompt="帮我建一份番茄档案：阳台盆栽 2 株，结果期，土培，放在南向阳台。">帮我建一份番茄档案</button>
+      <button type="button" data-prompt="记录一下：今天给番茄浇了水，叶片状态正常。">记录今天的浇水与观察</button>
+      <button type="button" data-prompt="查看我的养护待办，并告诉我番茄现在要不要浇水。">查看待办和养护建议</button>
+    </div>
+  </section>
+  <a class="logs-link" href="/logs" target="_blank" rel="noopener">查看工具调用日志 ↗</a>
+</aside>
+
+<div class="chat">
+  <main id="main">
+    <div id="wrap">
+      <section id="intro" aria-labelledby="introTitle">
+        <svg id="botanic" viewBox="0 0 240 150" height="120" aria-hidden="true"><ellipse cx="119" cy="137" rx="76" ry="5" fill="#dfe8d6"/><path d="M113 112Q103 59 42 72Q60 115 113 112" fill="#7da962"/><path d="M121 88Q108 33 183 10Q195 73 121 88" fill="#22634a"/><path d="M111 74Q67 63 80 17Q125 35 111 74" fill="#aac86f"/><path d="M122 128Q156 67 208 85Q183 135 122 128" fill="#4f895c"/><g fill="none" stroke="#214f3a" stroke-width="2" stroke-linecap="round"><path d="M117 137Q114 77 163 34M117 127Q115 98 59 80M121 94Q113 68 89 35M117 135Q144 103 186 93"/></g><g fill="none" stroke="#bdd48d" stroke-width="1.4"><path d="M122 84Q141 51 170 27M132 68L131 47M143 54L168 45M152 107L184 95M167 101L182 108"/></g></svg>
+        <h1 id="introTitle">今天，想聊聊哪株植物？</h1>
+        <p>描述叶片变化、光照和浇水情况，也可以附上一张番茄叶片照片。档案、养护记录和复查任务会按植株分别保存。</p>
+        <div class="intro-examples" aria-label="示例问题">
+          <button type="button" data-prompt="阳台番茄叶片出现了褐色斑点，帮我看看可能是什么问题？">番茄叶片有斑点</button>
+          <button type="button" data-prompt="绿萝的叶子变黄了，盆土还是湿的，应该怎么处理？">绿萝黄叶怎么处理？</button>
+          <button type="button" data-prompt="帮我建一份番茄档案：阳台盆栽 2 株，结果期，土培。">用一句话建立档案</button>
+          <button type="button" data-prompt="上海杨浦区今天适合给露天盆栽番茄浇水吗？">今天适合浇水吗？</button>
+        </div>
+        <div class="intro-meta" aria-hidden="true"><span>本地 CNN 番茄辅助识别</span><span>知识库来源可溯源</span><span>养护档案与复查日历</span></div>
+      </section>
+      <div id="thread" aria-live="polite"></div>
+    </div>
+  </main>
+  <footer>
+    <form id="composer" autocomplete="off">
+      <div id="preview" class="preview" hidden>
+        <img id="thumb" alt="待发送照片">
+        <span>照片仅用于本机 CNN 番茄叶片辅助识别</span>
+        <button type="button" id="remove" aria-label="移除照片">×</button>
+      </div>
+      <textarea id="input" rows="1" maxlength="2000" aria-label="养护问题或指令" placeholder="描述植物的情况，或让我帮你建档、记录养护…"></textarea>
+      <div class="composer-row">
+        <input id="photo" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+        <button type="button" id="attach" class="attach" disabled>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="2" y="3" width="20" height="18" rx="4"/><circle cx="8" cy="9" r="2"/><path d="m3 18 5-5 4 3 5-6 5 6"/></svg>
+          添加照片
+        </button>
+        <button type="button" id="contextChip" class="context-chip" title="切换植物档案">通用对话</button>
+        <span class="spacer"></span>
+        <button id="go" type="submit" disabled aria-label="发送">↑</button>
+      </div>
+    </form>
+    <p id="hint" class="hint"></p>
+  </footer>
+</div>
+</div>
+
+<div id="backdrop" aria-hidden="true"></div>
+
 <dialog id="keybox" aria-labelledby="keyTitle">
-<h2 id="keyTitle"></h2>
-<p id="keyInfo"></p>
-<label>API Key<input id="secret" type="password" maxlength="512" autocomplete="off" placeholder="粘贴密钥，不含 Bearer 前缀"></label>
-<p>密钥以明文保存在本机项目的 .local 目录，不会回显。提交作业时请排除该目录。修改密钥将清空当前模型的对话。</p>
-<div id="keyError" role="alert"></div>
-<div class="row"><button id="forget">删除密钥</button><button id="cancel">取消</button><button id="save">保存到本机</button></div>
+  <h2 id="keyTitle"></h2>
+  <p id="keyInfo"></p>
+  <label for="secret">API Key</label>
+  <input id="secret" type="password" maxlength="512" autocomplete="off" spellcheck="false" placeholder="粘贴密钥，不含 Bearer 前缀">
+  <p class="key-note">密钥以明文保存在本机项目的 .local 目录，不会回显。提交作业时请排除该目录。修改密钥将清空当前对话。</p>
+  <div id="keyError" role="alert"></div>
+  <div class="dialog-actions">
+    <button type="button" id="forget" class="btn-ghost danger">删除密钥</button>
+    <span class="spacer"></span>
+    <button type="button" id="cancel" class="btn-ghost">取消</button>
+    <button type="button" id="save" class="btn-primary">保存到本机</button>
+  </div>
 </dialog>
-<main><article><section id="intro">
-<svg id="botanic" viewBox="0 0 240 150" height="150" aria-hidden="true"><ellipse cx="119" cy="137" rx="76" ry="5" fill="#dfe8d6"/><path d="M113 112Q103 59 42 72Q60 115 113 112" fill="#7da962"/><path d="M121 88Q108 33 183 10Q195 73 121 88" fill="#22634a"/><path d="M111 74Q67 63 80 17Q125 35 111 74" fill="#aac86f"/><path d="M122 128Q156 67 208 85Q183 135 122 128" fill="#4f895c"/><g fill="none" stroke="#214f3a" stroke-width="2" stroke-linecap="round"><path d="M117 137Q114 77 163 34M117 127Q115 98 59 80M121 94Q113 68 89 35M117 135Q144 103 186 93"/></g><g fill="none" stroke="#bdd48d" stroke-width="1.4"><path d="M122 84Q141 51 170 27M132 68L131 47M143 54L168 45M152 107L184 95M167 101L182 108"/></g></svg>
-<h1>今天，想聊聊哪株植物？</h1><p>描述叶片变化、光照和浇水情况，也可以附上一张照片。</p>
-<nav><button>绿萝黄叶怎么处理？</button><button>番茄叶片有斑点</button><button>多肉何时浇水？</button><button>杨浦区今天适合浇水吗？</button></nav></section><div id="thread" aria-live="polite"></div></article></main>
-<footer><form><div id="preview" hidden><button type="button" id="remove">移除照片</button></div><textarea rows="2" maxlength="2000" aria-label="养护问题" placeholder="输入养护问题，按 Enter 发送…"></textarea><div class="row"><input id="photo" type="file" accept="image/png,image/jpeg,image/webp" hidden><button type="button" id="attach"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="2" y="3" width="20" height="18" rx="4"/><circle cx="8" cy="9" r="2"/><path d="m3 18 5-5 4 3 5-6 5 6"/></svg>添加照片</button><button id="go" disabled aria-label="发送">↑</button></div></form><small id="hint">对话按模型隔离，文字和照片将发送至所选服务。尚未接入病害 CNN。</small></footer>
-<script>
-const $=s=>document.querySelector(s), input=$('textarea'), form=$('form'), go=$('#go'), statusEl=$('#status'),thread=$('#thread'),preview=$('#preview'),hint=$('#hint'),tip=hint.textContent;
-let socket,ready=false,busy=false,answer,timing,started,photo='',count=0;
-function add(parent,tag,text='',cls=''){const el=document.createElement(tag);el.className=cls;el.textContent=text;parent.append(el);return el}
-function scrollEnd(){$('main').scrollTop=$('main').scrollHeight}
-const model=$('#model'),level=$('#level'),calls=new Map();
-const levels={auto:'默认',off:'关闭',low:'低',high:'高',max:'最高'};
-const keys=$('#keys'),box=$('#keybox'),secret=$('#secret'),threads=new Map();
-let current,saving=false;
-keys.onclick=()=>{
- $('#keyTitle').textContent=current.id+' · API Key';
- $('#keyInfo').textContent=current.provider==='tongji'?'使用同济 AGI 平台密钥，发送至 agi.tongji.edu.cn。':'使用智谱 Coding Plan 专用密钥。官方限定支持的客户端，自建网页可能被拒绝。不会回退到标准计费接口。';
- $('#forget').hidden=!current.configured;
- $('#keyError').textContent='';box.showModal();secret.focus();
-};
-box.onclose=()=>secret.value='';
-$('#cancel').onclick=()=>box.close();
-function store(key){
- if(!ready||saving)return;
- if(key!==null&&!/^[!-~]{1,512}$/.test(key)){$('#keyError').textContent='请填写不含空格的 API Key。';return}
- saving=true;secret.value='';update();
- socket.send(JSON.stringify({type:'key',provider:current.provider,key}));
-}
-$('#save').onclick=()=>store(secret.value.trim());
-$('#forget').onclick=()=>store(null);
-secret.onkeydown=e=>{if(e.key==='Enter')store(secret.value.trim())};
-function settings(models){
- const next=models.find(m=>m.current);
- if(current?.provider!==next.provider){
-  if(current){threads.set(current.provider,[...thread.childNodes]);$('#remove').click()}
-  thread.replaceChildren(...(threads.get(next.provider)||[]));
-  $('#intro').hidden=!!thread.childNodes.length;
- }
- current=next;
- if(saving){
-  saving=false;box.close();thread.replaceChildren();threads.delete(current.provider);$('#intro').hidden=false;
-  hint.textContent=current.configured?'已保存到本机，首次发送时验证密钥。':'已删除本机密钥。';
- }
- keys.textContent=current.configured?'管理密钥':'设置密钥';
- keys.classList.toggle('configured',current.configured);
- model.replaceChildren();level.replaceChildren();
- for(const [i,m] of models.entries()){
-  const option=new Option(`${m.provider==='tongji'?'同济':'智谱 Coding Plan'} / ${m.id}`,i,false,!!m.current);
-  model.add(option);
-  if(m.current)for(const key of m.thinking)level.add(new Option(`${levels[key]||key} · ${key}`,key,false,key===m.thinkingLevel));
- }
- if(!level.length)level.add(new Option('不支持'));
- model.title=model.selectedOptions[0].text;
-}
-function change(e){
- if(!ready||busy)return;
- ready=false;update();statusEl.textContent='切换中';hint.textContent=tip;
- socket.send(JSON.stringify({type:'change',index:Number(model.value),level:e.target===level?level.value:undefined}));
-}
-model.onchange=level.onchange=change;
-function update(){
- statusEl.textContent=!ready?'连接中':busy?'回答中':current.configured?'已配置':'待配置';statusEl.className=ready&&current.configured?'ok':'';
- keys.disabled=!ready||busy||saving;
- model.disabled=keys.disabled||model.length<2;level.disabled=keys.disabled||level.length<2;
- go.disabled=!ready||saving||(!busy&&!input.value.trim()&&!photo);go.textContent=busy?'■':'↑';go.ariaLabel=busy?'停止':'发送'
-}
-function finish(state){
- for(const {summary,label} of calls.values())summary.textContent=`${label}　未完成`;
- calls.clear();busy=false;timing.textContent=`${state} · ${count} 次工具调用 · ${((performance.now()-started)/1000).toFixed(2)} 秒`;update();scrollEnd()
-}
-function connect(){
- const ws=socket=new WebSocket(`ws://${location.host}/chat`);update();
- ws.onclose=()=>{if(ws!==socket)return;ready=false;if(busy)finish('连接中断');update();statusEl.textContent='已断开';hint.textContent='连接已断开，请点击「新对话」重新连接。'};
- ws.onmessage=event=>{if(ws!==socket)return;const m=JSON.parse(event.data);
- if(m.type==='ready'){settings(m.models);ready=true;update();return}
- if(m.type==='error'&&saving){saving=false;$('#keyError').textContent=m.text;update();return}
- if(!busy)return;
- if(m.type==='text')answer.append(m.text);
- if(m.type==='calling'){
-  count++;timing.textContent=`正在调用 ${m.label}…`;
-  const d=document.createElement('details');answer.before(d);
-  const summary=add(d,'summary',`${m.label}　查询中…`);
-  const pre=add(d,'pre',`参数：${JSON.stringify(m.args)}`);
-  calls.set(m.id,{summary,pre,label:m.label});
- }
- if(m.type==='tool'&&calls.has(m.id)){
-  const {summary,pre,label}=calls.get(m.id);calls.delete(m.id);
-  summary.textContent=`${label}　${m.isError?'失败':'完成'} · ${m.elapsed<1?'< 1':m.elapsed.toFixed(1)} ms`;
-  if(m.isError)summary.classList.add('error');
-  let result=m.result;
-  if(result.startsWith('{'))result=JSON.stringify(JSON.parse(result),null,2);
-  pre.append(`\n返回：${result}`);
-  timing.textContent=calls.size?`仍有 ${calls.size} 项调用中…`:`已调用 ${count} 次，正在整理…`;
- }
- if(m.type==='error'){answer.textContent=m.text;answer.classList.add('error');finish('未完成')}
- if(m.type==='done'){const stopped=m.status==='aborted';if(stopped&&!answer.textContent)answer.textContent='已停止生成。';finish(stopped?'已停止':'已完成')}
- scrollEnd()};
-}
-const thumb=new Image();thumb.alt='待发送照片';preview.prepend(thumb);
-$('#remove').onclick=()=>{photo='';preview.hidden=true;thumb.removeAttribute('src');update()};
-$('#attach').onclick=()=>$('#photo').click();$('#photo').onchange=async e=>{
- const file=e.target.files[0];if(!file)return;e.target.value='';
- try{if(file.size>12e6)throw Error();const bitmap=await createImageBitmap(file),scale=Math.min(1,900/Math.max(bitmap.width,bitmap.height)),c=document.createElement('canvas');c.width=bitmap.width*scale;c.height=bitmap.height*scale;c.getContext('2d').drawImage(bitmap,0,0,c.width,c.height);bitmap.close();const url=c.toDataURL('image/jpeg',.78);if(url.length>950000)throw Error();photo=url;$('#preview img').src=photo;preview.hidden=false;hint.textContent=tip;update()}catch{hint.textContent='无法读取照片，请选择 12 MB 以内的 JPG、PNG 或 WebP。'}
-};
-$('#reset').onclick=()=>{socket.close();threads.clear();current=null;calls.clear();ready=busy=saving=false;input.value='';$('#remove').click();thread.replaceChildren();$('#intro').hidden=false;hint.textContent=tip;connect()};
-const examples=['绿萝的叶子变黄了，盆土还是湿的。请查养护手册，告诉我怎么处理，以及三天后复查是几号。','阳台番茄叶片出现了黑斑，应该先检查什么？','多肉盆土表面干了，现在能浇水吗？'];
-examples.push('请查上海杨浦区的实时天气和降雨预报，再查番茄养护手册，告诉我今天露天盆栽番茄是否需要浇水。');
-document.querySelectorAll('nav button').forEach((b,i)=>b.onclick=()=>{input.value=examples[i];input.focus();update()});
-input.oninput=update;input.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();if(!busy)form.requestSubmit()}};
-form.onsubmit=e=>{e.preventDefault();if(!ready)return;if(busy){socket.send(JSON.stringify({stop:true}));return}if(!input.value.trim()&&!photo)return;
- if(!current.configured){keys.click();return}
- const text=input.value.trim()||'请根据照片给出养护建议。';busy=true;count=0;started=performance.now();$('#intro').hidden=true;
- const msg=add(thread,'div','','user');if(photo)add(msg,'img').src=photo;msg.append(text);const by=add(thread,'div','GreenWise','agent');timing=add(by,'span','正在分析…','timing');answer=add(thread,'div','','answer');socket.send(JSON.stringify({text,image:photo}));input.value='';$('#remove').click();hint.textContent=tip;scrollEnd();input.focus()};connect();
-</script></html>
+</body>
+</html>
