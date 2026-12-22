@@ -45,7 +45,7 @@ export async function readCompletion(body, emit) {
 
 export async function complete(model,key,level,messages,tools,signal,emit){
   const options=level==='auto'?{}:{thinking:{type:level==='off'?'disabled':'enabled'}};
-  if(model.provider==='zhipu')options.tool_stream=true;
+  if(model.provider==='zhipu-coding')options.tool_stream=true;
   if(!['auto','off'].includes(level))options.reasoning_effort=level;
   const response=await fetch(model.url,{
     method:'POST',redirect:'error',signal,

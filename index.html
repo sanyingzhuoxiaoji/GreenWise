@@ -48,7 +48,7 @@ const keys=$('#keys'),box=$('#keybox'),secret=$('#secret'),threads=new Map();
 let current,saving=false;
 keys.onclick=()=>{
  $('#keyTitle').textContent=current.id+' · API Key';
- $('#keyInfo').textContent=current.provider==='tongji'?'使用同济 AGI 平台密钥，发送至 agi.tongji.edu.cn。':'使用智谱标准 API 密钥，按量计费。不能使用 Coding Plan 套餐密钥。';
+ $('#keyInfo').textContent=current.provider==='tongji'?'使用同济 AGI 平台密钥，发送至 agi.tongji.edu.cn。':'使用智谱 Coding Plan 专用密钥。官方限定支持的客户端，自建网页可能被拒绝。不会回退到标准计费接口。';
  $('#forget').hidden=!current.configured;
  $('#keyError').textContent='';box.showModal();secret.focus();
 };
@@ -79,7 +79,7 @@ function settings(models){
  keys.classList.toggle('configured',current.configured);
  model.replaceChildren();level.replaceChildren();
  for(const [i,m] of models.entries()){
-  const option=new Option(`${m.provider==='tongji'?'同济':'智谱'} / ${m.id}`,i,false,!!m.current);
+  const option=new Option(`${m.provider==='tongji'?'同济':'智谱 Coding Plan'} / ${m.id}`,i,false,!!m.current);
   model.add(option);
   if(m.current)for(const key of m.thinking)level.add(new Option(`${levels[key]||key} · ${key}`,key,false,key===m.thinkingLevel));
  }

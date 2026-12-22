@@ -26,7 +26,7 @@ async function runTool(name,a,signal){
 }
 const models=[
   {provider:'tongji',id:'DeepSeek-V4.1-Flash',url:'https://agi.tongji.edu.cn/v1/chat/completions',thinking:['auto','off','low','high','max'],vision:true},
-  {provider:'zhipu',id:'glm-5.4',url:'https://open.bigmodel.cn/api/paas/v4/chat/completions',thinking:['auto','low','high','max'],vision:true}
+  {provider:'zhipu-coding',id:'glm-5.4',url:'https://open.bigmodel.cn/api/coding/paas/v4/chat/completions',thinking:['auto','low','high','max'],vision:true}
 ];
 const definitions=tools.map(({name,description,parameters})=>({type:'function',function:{name,description,parameters}}));
 const send=(ws,type,fields={})=>ws.send(JSON.stringify({type,...fields}));
