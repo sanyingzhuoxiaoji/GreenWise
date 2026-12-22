@@ -657,6 +657,14 @@ def write_outputs(
             "HTTP Range reads of only the Parquet row groups containing Tomato rows "
             "(shard 1, row groups 1-4); metadata columns read separately to locate rows."
         ),
+        "files": {
+            "images_dir": "data/tomato/<label>/<uuid>.jpg",
+            "n_images": int(len(meta)),
+            "total_image_bytes": int(sum((ROOT / p).stat().st_size for p in meta["path"])),
+            "split_csv": "data/split.csv",
+            "metadata_csv": "data/metadata.csv",
+            "external_csv": "data/external.csv",
+        },
         "class_mapping": CLASS_MAP,
         "counts_by_label": {
             lab: int((meta["label"] == lab).sum()) for lab in LABELS
