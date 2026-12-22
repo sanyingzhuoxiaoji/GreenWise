@@ -15,6 +15,7 @@ ARCHIVE = OUT_DIR / "GreenWise课程材料.zip"
 REQUIRED_FILES = [
     "README.md",
     "requirements.txt",
+    "SUBMISSION_CHECKLIST.md",
     ".gitignore",
     "start.cmd",
     "index.html",
