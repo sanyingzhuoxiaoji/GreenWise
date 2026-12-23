@@ -443,8 +443,10 @@ def save_last_state(
     classes: list[str] | None = None,
     scaler=None,
     training_complete: bool | None = None,
+    backbone: str = "resnet18",
 ) -> None:
     payload = {
+        "architecture": backbone,
         "epoch": int(completed_epochs),
         "model": model.state_dict(),
         "optimizer": optimizer.state_dict(),
@@ -471,9 +473,11 @@ def save_best_checkpoint(
     val_metrics: dict,
     epoch: int,
     classes: list[str] | None = None,
+    backbone: str = "resnet18",
 ) -> None:
     payload = {
-        "arch": "resnet18",
+        "arch": backbone,
+        "architecture": backbone,
         "classes": list(CLASSES if classes is None else classes),
         "img_size": IMG_SIZE,
         "normalize": {"mean": list(IMAGENET_MEAN), "std": list(IMAGENET_STD)},
@@ -649,6 +653,7 @@ def build_ood_reference(
     thermal: ThermalGuard,
     out_npz: Path,
     seed: int = SEED,
+    backbone: str = "resnet18",
 ) -> dict:
     """Build a general leaf-likeness reference bank with the ImageNet backbone.
 
@@ -656,8 +661,8 @@ def build_ood_reference(
     cats/dogs/objects/other plants that pass the colour and blur heuristics.
     """
     log("[范围外检测] 构建 ImageNet 通用叶片参考特征库")
-    backbone = build_imagenet_backbone(device)
-    backbone.eval()
+    backbone_model = build_imagenet_backbone(device, backbone=backbone)
+    backbone_model.eval()
     rng = np.random.RandomState(seed)
 
     def sample(items: list[dict], per_class: int) -> list[dict]:
@@ -682,7 +687,7 @@ def build_ood_reference(
                 thermal.check()
                 x = x.to(device, non_blocking=True)
                 with _autocast(device, amp_enabled):
-                    feat = forward_features(backbone, x)
+                    feat = forward_features(backbone_model, x)
                 feat = torch.nn.functional.normalize(feat.float(), dim=1)
                 chunks.append(feat.cpu().numpy().astype(np.float16))
         return np.concatenate(chunks, axis=0) if chunks else np.zeros((0, 512), dtype=np.float16)
@@ -713,7 +718,7 @@ def build_ood_reference(
         "val_p01_similarity": round(val_p01, 4) if val_p01 is not None else None,
         "val_min_similarity": round(val_min, 4) if val_min is not None else None,
         "val_sample_count": len(val_sample),
-        "backbone": "ImageNet ResNet18 (penultimate 512-d, cosine)",
+        "backbone": f"ImageNet {backbone} (penultimate features, cosine)",
     }
     log(
         f"[范围外检测] 参考库 {len(ref_items)} 张，阈值={threshold:.3f}，"
@@ -889,6 +894,7 @@ def finalize(
             thermal=thermal,
             out_npz=artifacts_dir / "ood_reference.npz",
             seed=args.seed,
+            backbone=getattr(args, "backbone", "resnet18"),
         )
     ood_threshold = float(ood_info["threshold"]) if ood_info is not None else None
     calibration["ood_similarity_threshold"] = ood_threshold
@@ -900,6 +906,8 @@ def finalize(
     best_ckpt.update(
         {
             "state_dict": model.state_dict(),
+            "architecture": getattr(args, "backbone", "resnet18"),
+            "arch": getattr(args, "backbone", "resnet18"),
             "classes": class_list,
             "temperature": float(temperature),
             "confidence_threshold": float(cal["confidence_threshold"]),
@@ -982,6 +990,9 @@ def finalize(
 
     config = {
         "mode": args.mode,
+        "backbone": getattr(args, "backbone", "resnet18"),
+        "freeze_epochs": getattr(args, "freeze_epochs", 0),
+        "head_lr": getattr(args, "head_lr", None),
         "epochs": args.epochs,
         "patience": args.patience,
         "batch_size": args.batch_size,
@@ -1077,7 +1088,15 @@ def parse_args(argv=None):
     parser.add_argument("--batch-size", type=int, default=32, help="批大小（默认 32）")
     parser.add_argument("--workers", type=int, default=4, help="DataLoader 进程数（默认 4，Windows 可设 0）")
     parser.add_argument("--lr", type=float, default=3e-4, help="AdamW 学习率（默认 3e-4）")
+    parser.add_argument("--head-lr", type=float, default=None, help="分类头学习率；默认与 --lr 相同")
     parser.add_argument("--weight-decay", type=float, default=1e-4, help="AdamW 权重衰减（默认 1e-4）")
+    parser.add_argument(
+        "--backbone",
+        choices=["resnet18", "efficientnet_b0"],
+        default="resnet18",
+        help="模型主干（默认 resnet18；M2 使用 efficientnet_b0）",
+    )
+    parser.add_argument("--freeze-epochs", type=int, default=0, help="前 N 轮冻结主干，只训练分类头（默认 0）")
     parser.add_argument("--seed", type=int, default=SEED, help="随机种子（默认 42）")
     parser.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"], help="训练设备（默认自动）")
     parser.add_argument("--temp-limit", type=float, default=TEMPERATURE_LIMIT_C, help="GPU 温度上限 °C（默认 90）")
@@ -1110,6 +1129,35 @@ def _resolve_cli_path(value: str) -> Path:
     return p if p.is_absolute() else (ROOT / p)
 
 
+def _make_optimizer(model, backbone: str, lr: float, head_lr: float, weight_decay: float):
+    if backbone == "efficientnet_b0":
+        head = list(model.classifier.parameters())
+        head_ids = {id(p) for p in head}
+        body = [p for p in model.parameters() if id(p) not in head_ids]
+    else:
+        head = list(model.fc.parameters())
+        head_ids = {id(p) for p in head}
+        body = [p for p in model.parameters() if id(p) not in head_ids]
+    if abs(float(head_lr) - float(lr)) < 1e-12:
+        return torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    return torch.optim.AdamW(
+        [
+            {"params": body, "lr": lr},
+            {"params": head, "lr": head_lr},
+        ],
+        weight_decay=weight_decay,
+    )
+
+
+def _set_backbone_trainable(model, backbone: str, trainable: bool) -> None:
+    if backbone == "efficientnet_b0":
+        params = model.features.parameters()
+    else:
+        params = (p for name, p in model.named_parameters() if not name.startswith("fc."))
+    for param in params:
+        param.requires_grad = bool(trainable)
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as fh:
@@ -1118,12 +1166,12 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def validate_final_lock(lock_path: Path, classes: list[str], data_csv: Path) -> tuple[dict, Path]:
+def validate_final_lock(lock_path: Path, classes: list[str], data_csv: Path, architecture: str = "resnet18") -> tuple[dict, Path]:
     """Validate the dev lock before final mode reads test/external data."""
     if not lock_path.is_file():
         raise FileNotFoundError(f"final 模式需要 dev 锁文件: {lock_path}")
     lock = json.loads(lock_path.read_text(encoding="utf-8"))
-    if lock.get("architecture") != "resnet18":
+    if lock.get("architecture") != architecture:
         raise ValueError(f"锁文件架构不匹配: {lock.get('architecture')!r}")
     if int(lock.get("img_size", 0)) != IMG_SIZE:
         raise ValueError(f"锁文件输入尺寸不匹配: {lock.get('img_size')} != {IMG_SIZE}")
@@ -1176,7 +1224,7 @@ def main(argv=None) -> int:
     if not dev_mode:
         if not args.lock:
             raise ValueError("--mode final 需要 --lock <dev_lock.json>；测试/外部集尚未读取")
-        lock, lock_weights = validate_final_lock(_resolve_cli_path(args.lock), classes, data_csv)
+        lock, lock_weights = validate_final_lock(_resolve_cli_path(args.lock), classes, data_csv, architecture=args.backbone)
         log(f"[锁定] 校验通过: {args.lock} -> {rel_to_root(lock_weights)}")
     else:
         log("[模式] dev: 仅读取 train/val，不读取 test/external，不写正式 manifest")
@@ -1235,15 +1283,16 @@ def main(argv=None) -> int:
     log("[加权] " + ", ".join(f"{c}={class_weights[i]:.3f}" for i, c in enumerate(classes)))
 
     # Model / loaders / optimizer
+    head_lr = args.lr if args.head_lr is None else args.head_lr
     try:
-        model = build_model(len(classes), pretrained=True)
+        model = build_model(len(classes), pretrained=True, backbone=args.backbone)
     except Exception as exc:
         raise RuntimeError(
-            f"加载 ImageNet 预训练 ResNet18 失败（缓存目录 {os.environ.get('TORCH_HOME')}）: {exc}"
+            f"加载 ImageNet 预训练 {args.backbone} 失败（缓存目录 {os.environ.get('TORCH_HOME')}）: {exc}"
         ) from exc
     model.to(device)
     criterion = nn.CrossEntropyLoss(weight=torch.tensor(class_weights, dtype=torch.float32, device=device))
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    optimizer = _make_optimizer(model, args.backbone, args.lr, head_lr, args.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.epochs), eta_min=args.lr * 0.01)
     scaler = torch.amp.GradScaler("cuda" if device.type == "cuda" else "cpu", enabled=amp_enabled)
 
@@ -1314,6 +1363,10 @@ def main(argv=None) -> int:
                 raise RuntimeError(
                     f"续训输入尺寸不一致：checkpoint={resume.get('img_size')}，当前={IMG_SIZE}"
                 )
+            if resume.get("architecture", "resnet18") != args.backbone:
+                raise RuntimeError(
+                    f"续训 backbone 不一致：checkpoint={resume.get('architecture', 'resnet18')}，当前={args.backbone}"
+                )
             model.load_state_dict(resume["model"])
             optimizer.load_state_dict(resume["optimizer"])
             scheduler.load_state_dict(resume["scheduler"])
@@ -1337,8 +1390,8 @@ def main(argv=None) -> int:
                 best_epoch = 0
                 epochs_no_improve = 0
                 history = []
-                model = build_model(len(classes), pretrained=True).to(device)
-                optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+                model = build_model(len(classes), pretrained=True, backbone=args.backbone).to(device)
+                optimizer = _make_optimizer(model, args.backbone, args.lr, head_lr, args.weight_decay)
                 scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.epochs), eta_min=args.lr * 0.01)
                 scaler = torch.amp.GradScaler("cuda" if device.type == "cuda" else "cpu", enabled=amp_enabled)
             else:
@@ -1359,10 +1412,14 @@ def main(argv=None) -> int:
             for epoch in range(start_epoch, args.epochs):
                 thermal.check()
                 epoch_start = time.time()
+                frozen = args.freeze_epochs > 0 and epoch < args.freeze_epochs
+                _set_backbone_trainable(model, args.backbone, not frozen)
                 model.train()
+                if frozen and args.backbone == "efficientnet_b0":
+                    model.features.eval()
                 running_loss = 0.0
                 seen = 0
-                log(f"===== Epoch {epoch + 1}/{args.epochs} 开始 (lr={optimizer.param_groups[0]['lr']:.2e}) =====")
+                log(f"===== Epoch {epoch + 1}/{args.epochs} 开始 (lr={optimizer.param_groups[0]['lr']:.2e}, frozen={frozen}) =====")
                 for step, (x, y) in enumerate(train_loader):
                     thermal.check()
                     x = x.to(device, non_blocking=True)
@@ -1405,7 +1462,7 @@ def main(argv=None) -> int:
                     best_f1 = float(val_metrics["macro_f1"])
                     best_epoch = epoch + 1
                     epochs_no_improve = 0
-                    save_best_checkpoint(best_path, model, val_metrics, best_epoch, classes=classes)
+                    save_best_checkpoint(best_path, model, val_metrics, best_epoch, classes=classes, backbone=args.backbone)
                 else:
                     epochs_no_improve += 1
                 completed_epochs = epoch + 1
@@ -1425,6 +1482,7 @@ def main(argv=None) -> int:
                     classes=classes,
                     scaler=scaler,
                     training_complete=False,
+                    backbone=args.backbone,
                 )
                 log(
                     f"Epoch {epoch + 1}/{args.epochs} 完成: train_loss={train_loss:.4f} val_loss={val_out['loss']:.4f} "
@@ -1459,6 +1517,7 @@ def main(argv=None) -> int:
             classes=classes,
             scaler=scaler,
             training_complete=True,
+            backbone=args.backbone,
         )
         if not best_path.is_file():
             raise RuntimeError("未找到最佳权重 best.pt，无法生成评估产物")
@@ -1495,7 +1554,7 @@ def main(argv=None) -> int:
                 artifacts_dir / "dev_lock.json",
                 {
                     "mode": "dev",
-                    "architecture": "resnet18",
+                    "architecture": args.backbone,
                     "img_size": IMG_SIZE,
                     "classes": list(classes),
                     "data_csv": rel_to_root(data_csv),
@@ -1531,6 +1590,7 @@ def main(argv=None) -> int:
             classes=classes,
             scaler=scaler,
             training_complete=training_finished,
+            backbone=args.backbone,
         )
         log(f"[温控停训] {exc}；已保存 {last_path}。重新运行同一命令将自动续训。")
         return 1
@@ -1551,6 +1611,7 @@ def main(argv=None) -> int:
             classes=classes,
             scaler=scaler,
             training_complete=training_finished,
+            backbone=args.backbone,
         )
         log(f"[中断] 已保存 {last_path}，重新运行同一命令将自动续训。")
         return 130

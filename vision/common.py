@@ -308,10 +308,17 @@ def load_image_rgb(path: Path, max_side: int | None = 1024) -> Image.Image:
 # ---------------------------------------------------------------------------
 # Model / transforms
 # ---------------------------------------------------------------------------
-def build_model(num_classes: int = len(CLASSES), pretrained: bool = False):
+def build_model(num_classes: int = len(CLASSES), pretrained: bool = False, backbone: str = "resnet18"):
     import torch.nn as nn
     from torchvision import models
 
+    if backbone == "efficientnet_b0":
+        weights = models.EfficientNet_B0_Weights.IMAGENET1K_V1 if pretrained else None
+        model = models.efficientnet_b0(weights=weights)
+        model.classifier[1] = nn.Linear(model.classifier[1].in_features, num_classes)
+        return model
+    if backbone != "resnet18":
+        raise ValueError(f"不支持的 backbone: {backbone}")
     weights = models.ResNet18_Weights.IMAGENET1K_V1 if pretrained else None
     model = models.resnet18(weights=weights)
     model.fc = nn.Linear(model.fc.in_features, num_classes)
@@ -365,11 +372,16 @@ IMAGENET_LEAF_COMPATIBLE = {
 }
 
 
-def build_imagenet_backbone(device=None):
-    """ImageNet-pretrained ResNet18 (forward_features ignores the classifier head)."""
+def build_imagenet_backbone(device=None, backbone: str = "resnet18"):
+    """ImageNet-pretrained backbone (forward_features ignores the classifier head)."""
     from torchvision import models
 
-    model = models.resnet18(weights=models.ResNet18_Weights.IMAGENET1K_V1)
+    if backbone == "efficientnet_b0":
+        model = models.efficientnet_b0(weights=models.EfficientNet_B0_Weights.IMAGENET1K_V1)
+    elif backbone == "resnet18":
+        model = models.resnet18(weights=models.ResNet18_Weights.IMAGENET1K_V1)
+    else:
+        raise ValueError(f"不支持的 backbone: {backbone}")
     if device is not None:
         model.to(device)
     model.eval()
@@ -429,9 +441,13 @@ def image_to_tensor(image: Image.Image):
 
 
 def forward_features(model, x):
-    """ResNet18 penultimate 512-d embedding."""
+    """Penultimate embedding for ResNet18 or EfficientNet-B0."""
     import torch.nn.functional as F
 
+    if hasattr(model, "features") and not hasattr(model, "layer4"):
+        x = model.features(x)
+        x = model.avgpool(x)
+        return x.flatten(1)
     x = model.conv1(x)
     x = model.bn1(x)
     x = F.relu(x, inplace=False)
@@ -452,7 +468,7 @@ def load_checkpoint(path: Path = BEST_PT, device=None):
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     ckpt = torch.load(path, map_location=device, weights_only=False)
     classes = list(ckpt.get("classes", CLASSES))
-    model = build_model(len(classes), pretrained=False)
+    model = build_model(len(classes), pretrained=False, backbone=ckpt.get("architecture", "resnet18"))
     state = ckpt.get("state_dict", ckpt.get("model"))
     if state is None:
         raise ValueError("权重文件缺少 state_dict")
