@@ -1,9 +1,10 @@
 import {test,expect} from 'bun:test';
-import {mkdirSync,writeFileSync,utimesSync,existsSync,rmSync} from 'node:fs';
-import {join} from 'node:path';
+import {createHash} from 'node:crypto';
+import {mkdirSync,writeFileSync,utimesSync,existsSync,rmSync,readFileSync} from 'node:fs';
+import {join,resolve} from 'node:path';
 import {redact,calendar} from './exports.js';
 import {readCompletion} from './chat.js';
-import {imageFile,cleanupOwnedImages} from './vision.js';
+import {imageFile,cleanupOwnedImages,visionComplete} from './vision.js';
 
 test('记录只保留问题，不保存身份信息、照片编码和密钥',()=>{
   const s=redact('杨浦区浇水 13812345678 110101200001010001 user@example.org API Key: sk-test123 data:image/jpeg;base64,abcd');
@@ -13,7 +14,7 @@ test('记录只保留问题，不保存身份信息、照片编码和密钥',()=
 test('图片请求不能访问任意本机目录或密钥',()=>{
   for(const path of ['../.local/tongji.key','..\\key.jpg','%2fetc.jpg','example.png'])expect(imageFile(path)).toBeNull();
 });
-test('评估服务清理只删除自己目录中的过期临时图片',()=>{
+test('正常/评估服务清理只删除自己目录中的过期临时图片',()=>{
   const root='.cache/cleanup-isolation-test';
   const normal=join(root,'normal');
   const evalDir=join(root,'eval');
@@ -22,13 +23,48 @@ test('评估服务清理只删除自己目录中的过期临时图片',()=>{
     mkdirSync(normal,{recursive:true});
     mkdirSync(evalDir,{recursive:true});
     const old=new Date(Date.now()-8*86400000);
-    writeFileSync(join(normal,'saved.jpg'),'normal-saved');
-    writeFileSync(join(evalDir,'temp.jpg'),'eval-temp');
-    utimesSync(join(normal,'saved.jpg'),old,old);
-    utimesSync(join(evalDir,'temp.jpg'),old,old);
-    cleanupOwnedImages(evalDir,new Set());
-    expect(existsSync(join(normal,'saved.jpg'))).toBe(true);
+    for(const [dir,name] of [[normal,'saved.jpg'],[normal,'temp.jpg'],[evalDir,'saved.jpg'],[evalDir,'temp.jpg']]){
+      writeFileSync(join(dir,name),`${dir}-${name}`);
+      utimesSync(join(dir,name),old,old);
+    }
+    cleanupOwnedImages(evalDir,new Set(['saved.jpg']));
+    expect(existsSync(join(evalDir,'saved.jpg'))).toBe(true);
     expect(existsSync(join(evalDir,'temp.jpg'))).toBe(false);
+    expect(existsSync(join(normal,'saved.jpg'))).toBe(true);
+    expect(existsSync(join(normal,'temp.jpg'))).toBe(true);
+    cleanupOwnedImages(normal,new Set(['saved.jpg']));
+    expect(existsSync(join(normal,'saved.jpg'))).toBe(true);
+    expect(existsSync(join(normal,'temp.jpg'))).toBe(false);
+    expect(existsSync(join(evalDir,'saved.jpg'))).toBe(true);
+  }finally{
+    rmSync(root,{recursive:true,force:true});
+  }
+});
+test('多作物 manifest 必须覆盖全部六个发布产物',()=>{
+  const root=resolve('.cache/manifest-regression-test');
+  const dir=join(root,'vision_multi');
+  const names=['best.pt','label_map.json','calibration.json','metrics.json','cases.json','case_library.npz'];
+  const writeManifest=(files)=>{
+    const entries={};
+    for(const name of files){
+      const path=join(dir,name);
+      const data=readFileSync(path);
+      entries[name]={size:data.length,sha256:createHash('sha256').update(data).digest('hex')};
+    }
+    writeFileSync(join(dir,'manifest.json'),JSON.stringify({schema:1,files:entries}));
+  };
+  rmSync(root,{recursive:true,force:true});
+  try{
+    mkdirSync(dir,{recursive:true});
+    for(const name of names)writeFileSync(join(dir,name),`content-${name}`);
+    writeManifest(names);
+    expect(visionComplete(dir)).toBe(true);
+    writeManifest(names.filter(name=>name!=='best.pt'));
+    expect(visionComplete(dir)).toBe(false);
+    writeFileSync(join(dir,'manifest.json'),JSON.stringify({schema:1,files:{}}));
+    expect(visionComplete(dir)).toBe(false);
+    rmSync(join(dir,'manifest.json'));
+    expect(visionComplete(dir)).toBe(false);
   }finally{
     rmSync(root,{recursive:true,force:true});
   }

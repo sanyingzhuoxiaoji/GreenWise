@@ -77,6 +77,14 @@ def _resolve_images_dir() -> Path:
     return ROOT / "artifacts" / "images"
 
 IMAGES_DIR = _resolve_images_dir()
+PUBLISH_ARTIFACTS = (
+    "best.pt",
+    "label_map.json",
+    "calibration.json",
+    "metrics.json",
+    "cases.json",
+    "case_library.npz",
+)
 def image_rel_path(name: str) -> str:
     """Path returned to the JS layer; it only uses the basename for /images/."""
     path = (IMAGES_DIR / name).resolve()
@@ -831,16 +839,21 @@ def write_artifact_manifest(artifacts_dir: Path, names: tuple[str, ...] | list[s
     return path
 
 
-def verify_artifact_manifest(artifacts_dir: Path, required: bool = False) -> bool:
+def verify_artifact_manifest(
+    artifacts_dir: Path,
+    required: bool = False,
+    required_names: tuple[str, ...] | None = None,
+) -> bool:
     """Verify artifact hashes when manifest.json exists.
 
     Legacy tomato artifacts have no manifest and remain readable. The multi-crop
-    directory requires a manifest so a retrain cannot mix new best.pt with old
-    metrics, calibration, or case-library files.
+    directory requires a manifest, and any manifest must cover all six publish
+    artifacts so deleting a manifest entry cannot bypass validation.
     """
     manifest = artifacts_dir / "manifest.json"
     if not manifest.is_file():
         return not required
+    names = PUBLISH_ARTIFACTS if required_names is None else tuple(required_names)
     try:
         payload = json.loads(manifest.read_text(encoding="utf-8-sig"))
         if not isinstance(payload, dict) or payload.get("schema") != 1:
@@ -848,24 +861,29 @@ def verify_artifact_manifest(artifacts_dir: Path, required: bool = False) -> boo
         files = payload.get("files")
         if not isinstance(files, dict) or not files:
             return False
+        if any(name not in files for name in names):
+            return False
+        base = artifacts_dir.resolve()
         for name, meta in files.items():
-            if not isinstance(name, str) or not isinstance(meta, dict):
+            if not isinstance(name, str) or not name or name in (".", "..") or "/" in name or "\\" in name:
                 return False
-            path = artifacts_dir / name
-            if not path.is_file():
+            if not isinstance(meta, dict):
+                return False
+            path = (artifacts_dir / name).resolve()
+            if path.parent != base or not path.is_file():
                 return False
             stat = path.stat()
-            if stat.st_size != meta.get("size"):
+            if not isinstance(meta.get("size"), int) or stat.st_size != meta.get("size"):
                 return False
             expected = meta.get("sha256")
-            if not isinstance(expected, str):
+            if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", expected):
                 return False
-            key = (str(path.resolve()), stat.st_mtime_ns, stat.st_size)
+            key = (str(path), stat.st_mtime_ns, stat.st_size)
             actual = _ARTIFACT_MANIFEST_CACHE.get(key)
             if actual is None:
                 actual = _file_sha256(path)
                 _ARTIFACT_MANIFEST_CACHE[key] = actual
-            if actual != expected:
+            if actual != expected.lower():
                 return False
         return True
     except (OSError, ValueError, TypeError, json.JSONDecodeError):

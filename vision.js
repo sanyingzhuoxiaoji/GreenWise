@@ -8,7 +8,7 @@ const root=import.meta.dir;
 const localPython='D:/download/Miniconda3/envs/pytor/python.exe';
 export const python=process.env.GREENWISE_PYTHON||(existsSync(localPython)?localPython:'python');
 // A model directory is publishable only after train.py has finished finalize().
-// best.pt is written during training; metrics.json is written last.
+// best.pt is written during training; manifest.json is written last.
 const requiredArtifacts=['best.pt','label_map.json','calibration.json','metrics.json','cases.json','case_library.npz'];
 const artifactPath=(dir,name)=>resolve(root,dir,name);
 const manifestCache=new Map();
@@ -17,20 +17,33 @@ function fileSha256(path){
   hash.update(readFileSync(path));
   return hash.digest('hex');
 }
+function isMultiArtifactDir(dir){
+  if(basename(resolve(root,dir))==='vision_multi')return true;
+  try{
+    const data=JSON.parse(readFileSync(artifactPath(dir,'label_map.json'),'utf8'));
+    return (data.classes||[]).some(item=>item&&typeof item.code==='string'&&item.code.includes('__'));
+  }catch{return false}
+}
 function manifestConsistent(dir){
+  const multi=isMultiArtifactDir(dir);
   const manifest=artifactPath(dir,'manifest.json');
-  if(!existsSync(manifest))return dir!=='artifacts/vision_multi';
+  if(!existsSync(manifest))return !multi;
   try{
     const data=JSON.parse(readFileSync(manifest,'utf8'));
-    if(data?.schema!==1||!data.files||typeof data.files!=='object')return false;
-    for(const [name,meta] of Object.entries(data.files)){
+    if(data?.schema!==1||!data.files||typeof data.files!=='object'||Array.isArray(data.files))return false;
+    const files=data.files;
+    if(!requiredArtifacts.every(name=>Object.prototype.hasOwnProperty.call(files,name)))return false;
+    for(const [name,meta] of Object.entries(files)){
+      if(typeof name!=='string'||!name||name==='.'||name==='..'||name.includes('/')||name.includes('\\'))return false;
+      if(!meta||typeof meta!=='object'||!Number.isSafeInteger(meta.size)||meta.size<0)return false;
+      if(typeof meta.sha256!=='string'||!/^[0-9a-f]{64}$/i.test(meta.sha256))return false;
       const path=artifactPath(dir,name);
-      if(!existsSync(path)||!meta||typeof meta.sha256!=='string')return false;
+      if(!existsSync(path))return false;
       const st=statSync(path);
       if(st.size!==meta.size)return false;
       const key=`${path}|${st.mtimeMs}|${st.size}`;
       if(!manifestCache.has(key))manifestCache.set(key,fileSha256(path));
-      if(manifestCache.get(key)!==meta.sha256)return false;
+      if(manifestCache.get(key)!==meta.sha256.toLowerCase())return false;
     }
     return true;
   }catch{return false}
@@ -68,7 +81,13 @@ export function visionMeta(){
 }
 // Normal and --evaluate services must never share a writable image directory:
 // each cleanup task only knows the records in its own SQLite database.
-const imageDir=(process.env.GREENWISE_IMAGE_DIR||(process.argv.includes('--evaluate')?'eval-output/images':'artifacts/images')).replaceAll('\\','/');
+// A custom GREENWISE_IMAGE_DIR is treated as a root; the mode subdirectory is
+// always appended so sharing one configured root cannot merge the two services.
+const imageMode=process.argv.includes('--evaluate')?'evaluate':'normal';
+const configuredImageRoot=(process.env.GREENWISE_IMAGE_DIR||'').trim().replaceAll('\\','/').replace(/\/+$/,'');
+const imageDir=configuredImageRoot
+  ? `${configuredImageRoot}/${imageMode}`
+  : (imageMode==='evaluate'?'eval-output/images':'artifacts/images');
 export const imagesDirectory=()=>resolve(root,imageDir);
 export function cleanupOwnedImages(dir,keep=new Set(),now=Date.now(),maxAgeMs=7*86400000){
   mkdirSync(dir,{recursive:true});
