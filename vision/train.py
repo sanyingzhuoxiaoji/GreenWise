@@ -756,6 +756,7 @@ def finalize(
     labels_zh: dict[str, str] | None = None,
     locked_calibration: dict | None = None,
     training_config: dict | None = None,
+    locked_ood: dict | None = None,
 ) -> None:
     class_list = list(CLASSES if classes is None else classes)
     zh_map = dict(LABELS_ZH if labels_zh is None else labels_zh)
@@ -880,9 +881,10 @@ def finalize(
             classes=class_list,
         )
 
-    # Out-of-scope reference bank (ImageNet embeddings of tomato leaves)
-    ood_info = None
-    if args.no_ood:
+    ood_info = locked_ood
+    if locked_ood is not None:
+        calibration["ood_lock"] = locked_ood
+    elif args.no_ood:
         log("[范围外检测] 已通过 --no-ood 跳过通用叶片参考库构建")
     else:
         ood_info = build_ood_reference(
@@ -1117,6 +1119,7 @@ def parse_args(argv=None):
         help="可选类别定义 JSON（相对项目根目录）；支持 {\"classes\":[{\"code\",\"zh\"}]} 或 [\"code\",...]；默认使用内置番茄 10 类",
     )
     parser.add_argument("--no-ood", action="store_true", help="跳过通用叶片 OOD 参考库构建（多作物训练）")
+    parser.add_argument("--ood-lock", help="final 复用预先校准的 OOD 参考库及阈值，不重新拟合")
     parser.add_argument("--no-case-library", action="store_true", help="跳过病例库特征提取")
     return parser.parse_args(argv)
 
@@ -1437,6 +1440,9 @@ def main(argv=None) -> int:
     lock = None
     lock_weights = None
     provenance = None
+    locked_ood = None
+    if args.ood_lock and (dev_mode or args.no_ood):
+        raise ValueError("--ood-lock 仅供 final 使用，且不能与 --no-ood 同用")
     if not dev_mode:
         if not args.lock:
             raise ValueError("--mode final 需要 --lock <dev_lock.json>；测试/外部集尚未读取")
@@ -1452,6 +1458,14 @@ def main(argv=None) -> int:
             f"epochs_without_improvement={provenance['epochs_without_improvement']}"
         )
     artifacts_dir.mkdir(parents=True, exist_ok=True)
+    if args.ood_lock:
+        from vision.ood_lock import install_ood_lock
+
+        locked_ood = install_ood_lock(
+            _resolve_cli_path(args.ood_lock), data_csv, args.backbone, args.seed,
+            artifacts_dir / "ood_reference.npz",
+        )
+        log(f"[锁定] OOD 参考库 {locked_ood['count']} 张，阈值={locked_ood['threshold']}")
     if dev_mode:
         log("[模式] dev: 仅读取 train/val，不读取 test/external，不写正式 manifest")
 
@@ -1570,6 +1584,7 @@ def main(argv=None) -> int:
                 labels_zh=labels_zh,
                 locked_calibration=lock["calibration"],
                 training_config=provenance["config"],
+                locked_ood=locked_ood,
             )
             log("[最终评估] 完成；未使用 test/external 重新训练或重新拟合阈值")
             return 0
