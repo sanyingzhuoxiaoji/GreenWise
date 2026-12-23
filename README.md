@@ -292,6 +292,36 @@ D:\download\Miniconda3\envs\pytor\python.exe -u vision\train.py `
 - `--no-ood` 可跳过 OOD 参考库（多作物训练默认保留，用全作物训练样本构建通用叶片参考库）；`--no-case-library` 可跳过 46k 特征提取。
 - 训练完成后 worker 自动优先读取 `artifacts/vision_multi/`（必须完整收尾且 `manifest.json` 哈希一致）；如需强制指定，可设置 `GREENWISE_VISION_DIR=artifacts/vision` 或 `artifacts/vision_multi`。`fetch_full.py` 会在 `data/external.csv` 存在时生成 `data/full_external.csv`。
 
+**V3 自然环境数据（PlantWild v1，独立实验，不替换当前默认模型）：**
+
+```powershell
+# 下载/校验/解压 PlantWild v1，并冻结六作物 26 类候选清单（seed 42）
+D:\download\Miniconda3\envs\pytor\python.exe -B fetch_field.py
+# 已有 .cache/plantwild.zip 时：
+D:\download\Miniconda3\envs\pytor\python.exe -B fetch_field.py --no-download
+```
+
+- 输出：`data/plantwild/` 原图与官方元数据；`data/field_classes.json`（20 病害 + 6 健康叶片）、`data/field_split.csv`、`data/field_metadata.csv`、`data/field_excluded.csv`、`data/field_external.csv`、`data/field_source.json`；人工抽查联系表在 `.cache/field_review/`。
+- 清洗规则：同标签同源 URL 与 dHash 近重复按组划分；跨标签 ZIP 指纹/URL 冲突直接排除不自动改标签；官方 test > val > train 优先保留，缺额时只从 train 整组补齐 60/10/20 目标。
+- `vision/train.py` 默认 **`--mode dev`**：只读取 train/val，不读取 test/external，不写正式 `manifest.json`；训练结束后生成 `dev_lock.json`。旧命令如用于开发复现请显式加 `--mode dev`。
+- 最终评估必须用 `--mode final --lock <dev_lock.json>`；脚本先校验架构、224px、类别、数据 SHA-256、权重 SHA-256 与锁定校准阈值，校验通过后才读取 test/external，且不重新训练或重新拟合阈值。
+
+```powershell
+# M1 开发实验（示例）
+D:\download\Miniconda3\envs\pytor\python.exe -u vision\train.py `
+  --mode dev --data data\field_split.csv --classes-json data\field_classes.json `
+  --artifacts artifacts\experiments\M1_resnet18 `
+  --epochs 25 --patience 5 --batch-size 32 --lr 3e-4 --weight-decay 1e-4 `
+  --workers 4 --device cuda --seed 42
+
+# 锁定后最终盲测（示例）
+D:\download\Miniconda3\envs\pytor\python.exe -u vision\train.py `
+  --mode final --lock artifacts\experiments\M1_resnet18\dev_lock.json `
+  --data data\field_split.csv --classes-json data\field_classes.json `
+  --external data\field_external.csv --artifacts artifacts\experiments\M1_final `
+  --workers 0 --device cuda
+```
+
 本轮最终结果（修正 dHash 划分后从头重训，seed 42，15 轮，最佳 epoch 13）：
 
 - 验证集：accuracy 99.36%，macro-F1 99.12%（8,166 张）。

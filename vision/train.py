@@ -20,9 +20,11 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import os
 import random
+import shutil
 import subprocess
 import sys
 import threading
@@ -208,17 +210,24 @@ def _make_item(
     }
 
 
-def load_split_items(csv_path: Path, classes: list[str] | None = None) -> tuple[list[dict], list[dict], list[dict]]:
+def load_split_items(
+    csv_path: Path,
+    classes: list[str] | None = None,
+    allowed_splits: tuple[str, ...] = ("train", "val", "test"),
+) -> tuple[list[dict], list[dict], list[dict]]:
     if not csv_path.is_file():
         raise FileNotFoundError(f"找不到数据清单 {csv_path}（需要列 path,label,split）")
     rows = read_csv_rows(csv_path, ("path", "label", "split"), classes=classes)
     class_to_idx = CLASS_TO_IDX if classes is None else {name: i for i, name in enumerate(classes)}
     splits: dict[str, list[dict]] = {"train": [], "val": [], "test": []}
+    allowed = set(allowed_splits)
     seen: set[tuple[str, str]] = set()
     for row in rows:
         split = row.get("split", "")
         if split not in splits:
             raise ValueError(f"{csv_path} 第 {row['lineno']} 行: split 必须是 train/val/test，得到 {split!r}")
+        if split not in allowed:
+            continue
         item = _make_item(row["path"], row["label"], split, row["lineno"], csv_path, class_to_idx)
         key = (item["rel_path"], split)
         if key in seen:
@@ -740,6 +749,7 @@ def finalize(
     thermal: ThermalGuard,
     classes: list[str] | None = None,
     labels_zh: dict[str, str] | None = None,
+    locked_calibration: dict | None = None,
 ) -> None:
     class_list = list(CLASSES if classes is None else classes)
     zh_map = dict(LABELS_ZH if labels_zh is None else labels_zh)
@@ -753,15 +763,37 @@ def finalize(
     val_logits, val_labels = val_out["logits"], val_out["labels"]
     if len(val_labels) == 0:
         raise RuntimeError("验证集为空，无法校准阈值")
-    temperature = fit_temperature(val_logits, val_labels)
-    cal = calibrate_threshold(softmax_np(val_logits, temperature), val_labels)
+    if locked_calibration is not None:
+        temperature = float(locked_calibration["temperature"])
+        locked_threshold = float(locked_calibration["confidence_threshold"])
+        val_probs = softmax_np(val_logits, temperature)
+        val_pred = val_probs.argmax(axis=1)
+        val_conf = val_probs.max(axis=1)
+        accepted = val_conf >= locked_threshold
+        val_acc = float((val_pred == val_labels).mean())
+        coverage = float(accepted.mean())
+        selective = float((val_pred[accepted] == val_labels[accepted]).mean()) if accepted.any() else 0.0
+        cal = {
+            "confidence_threshold": round(locked_threshold, 3),
+            "val_coverage": round(coverage, 4),
+            "val_selective_accuracy": round(selective, 4),
+            "val_accuracy": round(val_acc, 4),
+            "target_accuracy": locked_calibration.get("target_accuracy"),
+            "fallback": bool(locked_calibration.get("threshold_fallback", False)),
+        }
+        calibration_method = "locked dev calibration (no test-set fitting)"
+        log(f"[校准] 使用锁定的 dev 阈值 T={temperature:.3f}, threshold={locked_threshold:.3f}")
+    else:
+        temperature = fit_temperature(val_logits, val_labels)
+        cal = calibrate_threshold(softmax_np(val_logits, temperature), val_labels)
+        calibration_method = "temperature scaling (validation NLL) + validation confidence threshold"
     val_probs = softmax_np(val_logits, temperature)
     ece_before = expected_calibration_error(softmax_np(val_logits, 1.0), val_labels)
     ece_after = expected_calibration_error(val_probs, val_labels)
     val_metrics, _val_probs, _val_preds = metrics_from_logits(val_logits, val_labels, temperature, class_list)
     val_metrics["loss"] = round(val_out["loss"], 4)
     calibration = {
-        "method": "temperature scaling (validation NLL) + validation confidence threshold",
+        "method": calibration_method,
         "temperature": float(temperature),
         "confidence_threshold": float(cal["confidence_threshold"]),
         "uncertain_rule": "uncertain = confidence < confidence_threshold (or image quality check fails)",
@@ -796,9 +828,8 @@ def finalize(
     else:
         log("[测试集] data/split.csv 中没有 split=test 的样本，跳过测试集评估")
 
-    # External evaluation (optional). data/external.csv may arrive after training
-    # started, so retry loading it now if it was empty at launch.
-    if not external_items:
+    # External evaluation (optional). Only final mode may read external data.
+    if args.mode == "final" and not external_items:
         try:
             external_items = load_external_items(Path(args.external), classes=class_list)
         except Exception as exc:
@@ -950,6 +981,7 @@ def finalize(
     atomic_write_json(artifacts_dir / "calibration.json", calibration)
 
     config = {
+        "mode": args.mode,
         "epochs": args.epochs,
         "patience": args.patience,
         "batch_size": args.batch_size,
@@ -968,13 +1000,14 @@ def finalize(
         "temperature_limit_c": args.temp_limit,
         "temperature_interval_s": args.temp_interval,
         "data_csv": str(args.data),
-        "external_csv": str(args.external) if Path(args.external).is_file() else None,
+        "external_csv": str(args.external) if args.mode == "final" and Path(args.external).is_file() else None,
         "best_epoch": int(best_epoch),
         "epochs_completed": int(completed_epochs),
         "early_stopped": bool(early_stopped),
     }
     metrics = {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "mode": args.mode,
         "seed": args.seed,
         "config": config,
         "classes": class_list,
@@ -1023,9 +1056,11 @@ def finalize(
         "cases.json",
         "case_library.npz",
     ]
-    if all((artifacts_dir / name).is_file() for name in publish_names):
+    if args.mode == "final" and all((artifacts_dir / name).is_file() for name in publish_names):
         write_artifact_manifest(artifacts_dir, publish_names)
         log(f"[发布] 已写入产物清单 manifest.json（{len(publish_names)} 个文件）")
+    elif args.mode != "final":
+        log("[发布] dev 模式不写正式 manifest.json；最终评估请使用 --mode final --lock dev_lock.json")
     log(f"[完成] 最佳轮次={best_epoch}, val_macro_f1={best_f1:.4f}, 产物目录={artifacts_dir}")
 
 
@@ -1050,6 +1085,17 @@ def parse_args(argv=None):
     parser.add_argument("--no-temp-monitor", action="store_true", help="禁用 GPU 温度监控（仅建议 CPU 调试）")
     parser.add_argument("--fresh", action="store_true", help="忽略 last.pt，从头开始训练")
     parser.add_argument(
+        "--mode",
+        choices=["dev", "final"],
+        default="dev",
+        help="dev: 只用 train/val，不读取 test/external，不写正式发布清单；final: 校验 dev_lock 后读取 test/external 做锁定评估",
+    )
+    parser.add_argument(
+        "--lock",
+        default=None,
+        help="final 模式必填：dev 模式生成的 dev_lock.json（相对项目根目录）",
+    )
+    parser.add_argument(
         "--classes-json",
         default=None,
         help="可选类别定义 JSON（相对项目根目录）；支持 {\"classes\":[{\"code\",\"zh\"}]} 或 [\"code\",...]；默认使用内置番茄 10 类",
@@ -1062,6 +1108,42 @@ def parse_args(argv=None):
 def _resolve_cli_path(value: str) -> Path:
     p = Path(value)
     return p if p.is_absolute() else (ROOT / p)
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def validate_final_lock(lock_path: Path, classes: list[str], data_csv: Path) -> tuple[dict, Path]:
+    """Validate the dev lock before final mode reads test/external data."""
+    if not lock_path.is_file():
+        raise FileNotFoundError(f"final 模式需要 dev 锁文件: {lock_path}")
+    lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    if lock.get("architecture") != "resnet18":
+        raise ValueError(f"锁文件架构不匹配: {lock.get('architecture')!r}")
+    if int(lock.get("img_size", 0)) != IMG_SIZE:
+        raise ValueError(f"锁文件输入尺寸不匹配: {lock.get('img_size')} != {IMG_SIZE}")
+    if list(lock.get("classes", [])) != list(classes):
+        raise ValueError("锁文件类别与当前 --classes-json 不一致")
+    expected_data = lock.get("data_sha256")
+    if not expected_data or _sha256_file(data_csv) != expected_data:
+        raise ValueError("锁文件 data_sha256 与当前数据清单不一致")
+    weights_rel = lock.get("weights_path")
+    if not isinstance(weights_rel, str) or not weights_rel:
+        raise ValueError("锁文件缺少 weights_path")
+    weights_path = _resolve_cli_path(weights_rel)
+    if not weights_path.is_file():
+        raise FileNotFoundError(f"锁文件权重不存在: {weights_path}")
+    if _sha256_file(weights_path) != lock.get("weights_sha256"):
+        raise ValueError("锁文件 weights_sha256 与当前权重不一致")
+    cal = lock.get("calibration")
+    if not isinstance(cal, dict) or "temperature" not in cal or "confidence_threshold" not in cal:
+        raise ValueError("锁文件缺少 calibration.temperature / confidence_threshold")
+    return lock, weights_path
 
 
 def pick_device(name: str):
@@ -1088,6 +1170,16 @@ def main(argv=None) -> int:
     external_csv = _resolve_cli_path(args.external)
     args.data = str(data_csv)
     args.external = str(external_csv)
+    dev_mode = args.mode == "dev"
+    lock = None
+    lock_weights = None
+    if not dev_mode:
+        if not args.lock:
+            raise ValueError("--mode final 需要 --lock <dev_lock.json>；测试/外部集尚未读取")
+        lock, lock_weights = validate_final_lock(_resolve_cli_path(args.lock), classes, data_csv)
+        log(f"[锁定] 校验通过: {args.lock} -> {rel_to_root(lock_weights)}")
+    else:
+        log("[模式] dev: 仅读取 train/val，不读取 test/external，不写正式 manifest")
 
     set_seed(args.seed)
     device = pick_device(args.device)
@@ -1096,7 +1188,8 @@ def main(argv=None) -> int:
 
     # Data
     log(f"[数据] 读取 {data_csv} ...")
-    train_items, val_items, test_items = load_split_items(data_csv, classes=classes)
+    allowed_splits = ("train", "val") if dev_mode else ("train", "val", "test")
+    train_items, val_items, test_items = load_split_items(data_csv, classes=classes, allowed_splits=allowed_splits)
     if not train_items:
         raise ValueError("训练集为空，请检查 data/split.csv")
     train_present = {it["label"] for it in train_items}
@@ -1113,9 +1206,13 @@ def main(argv=None) -> int:
         _missing = [c for c in classes if c not in {it["label"] for it in _items}]
         if _items and _missing:
             log(f"[数据] 警告: {_name} 缺少类别 {_missing}")
-    external_items = load_external_items(external_csv, classes=classes)
-    if not external_items:
-        log("[数据] 启动时未发现外部测试集 data/external.csv，将在收尾时重试")
+    if dev_mode:
+        test_items = []
+        external_items = []
+    else:
+        external_items = load_external_items(external_csv, classes=classes)
+        if not external_items:
+            log("[数据] 启动时未发现外部测试集 data/external.csv，将在收尾时重试")
     counts = {"train": len(train_items), "val": len(val_items), "test": len(test_items)}
     log(f"[数据] train={counts['train']}, val={counts['val']}, test={counts['test']}, external={len(external_items)}")
     if test_items:
@@ -1152,6 +1249,49 @@ def main(argv=None) -> int:
 
     train_loader = make_loader(train_items, train_transform(), args.batch_size, shuffle=True, workers=args.workers, pin_memory=amp_enabled, persistent=args.workers > 0, seed=args.seed)
     val_loader = make_loader(val_items, eval_transform(), args.batch_size, shuffle=False, workers=args.workers, pin_memory=amp_enabled, persistent=args.workers > 0)
+
+    if not dev_mode:
+        ckpt = torch.load(lock_weights, map_location=device, weights_only=False)
+        if list(ckpt.get("classes", [])) != list(classes):
+            raise ValueError("锁文件权重类别与当前类别不一致")
+        model.load_state_dict(ckpt["state_dict"])
+        model.eval()
+        final_best_path = artifacts_dir / "best.pt"
+        if final_best_path.resolve() != lock_weights.resolve():
+            shutil.copyfile(lock_weights, final_best_path)
+        thermal = ThermalGuard(args.temp_limit, args.temp_interval, enabled=not args.no_temp_monitor)
+        thermal.start()
+        try:
+            finalize(
+                args,
+                model,
+                final_best_path,
+                artifacts_dir,
+                val_loader,
+                test_items,
+                external_items,
+                train_items + val_items,
+                train_items,
+                criterion,
+                int(lock.get("epochs_completed", lock.get("best_epoch", 0))),
+                int(lock.get("best_epoch", 0)),
+                False,
+                [],
+                float(lock.get("val_macro_f1", 0.0)),
+                0,
+                class_weights,
+                counts,
+                device,
+                amp_enabled,
+                thermal,
+                classes=classes,
+                labels_zh=labels_zh,
+                locked_calibration=lock["calibration"],
+            )
+            log("[最终评估] 完成；未使用 test/external 重新训练或重新拟合阈值")
+            return 0
+        finally:
+            thermal.stop()
 
     best_path = artifacts_dir / "best.pt"
     last_path = artifacts_dir / "last.pt"
@@ -1349,6 +1489,26 @@ def main(argv=None) -> int:
             classes=classes,
             labels_zh=labels_zh,
         )
+        if dev_mode:
+            cal_payload = json.loads((artifacts_dir / "calibration.json").read_text(encoding="utf-8"))
+            atomic_write_json(
+                artifacts_dir / "dev_lock.json",
+                {
+                    "mode": "dev",
+                    "architecture": "resnet18",
+                    "img_size": IMG_SIZE,
+                    "classes": list(classes),
+                    "data_csv": rel_to_root(data_csv),
+                    "data_sha256": _sha256_file(data_csv),
+                    "weights_path": rel_to_root(best_path),
+                    "weights_sha256": _sha256_file(best_path),
+                    "best_epoch": int(best_epoch),
+                    "epochs_completed": int(completed_epochs),
+                    "val_macro_f1": float(best_f1),
+                    "calibration": cal_payload,
+                },
+            )
+            log(f"[锁定] dev 锁文件已写入: {rel_to_root(artifacts_dir / 'dev_lock.json')}")
         try:
             last_path.unlink(missing_ok=True)
         except Exception:
