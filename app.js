@@ -832,7 +832,7 @@ function connect() {
    $('#keyInfo').textContent = current.provider === 'tongji'
      ? '使用同济 AGI 平台密钥，发送至 agi.tongji.edu.cn。'
      : current.provider === 'omp'
-       ? '通过本机 omp auth-gateway 调用；默认 @smol 走 DeepSeek，不占用 GPT。网关启用认证时填写 omp auth-gateway token；使用 --no-auth 时留空即可。'
+       ? '通过本机 omp auth-gateway 调用；已接入全部 omp 角色与模型（含 GPT）。测试请只用非 GPT 条目，GPT 条目可能产生费用。网关启用认证时填写 omp auth-gateway token；使用 --no-auth 时留空即可。'
        : '使用智谱 Coding Plan 专用密钥。官方限定支持的客户端，自建网页可能被拒绝。不会回退到标准计费接口。';
   $('#forget').hidden = !current.configured;
   keyError.textContent = '';

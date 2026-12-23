@@ -34,13 +34,30 @@ setInterval(cleanupImages,6*3600000);
 // Each mode has its own image directory and database, so neither cleanup can
 // delete the other service's saved photos or heatmaps.
 const ompGatewayUrl=(process.env.OMP_GATEWAY_URL||'http://127.0.0.1:4000/v1/chat/completions').trim().replace(/\/+$/,'');
-const ompModelId=(process.env.OMP_MODEL||'@smol').trim();
+const ompGatewayBase=ompGatewayUrl.replace(/\/v1\/chat\/completions$/,'');
+const ompRoles=['@smol','@tiny','@slow','@task','@commit','@default','@plan','@vision'];
+async function ompModelIds(){
+  const ids=[];
+  const envModel=(process.env.OMP_MODEL||'').trim();
+  if(envModel)ids.push(envModel);
+  ids.push(...ompRoles);
+  try{
+    const response=await fetch(`${ompGatewayBase}/v1/models`,{signal:AbortSignal.timeout(2500)});
+    if(response.ok){
+      const data=await response.json();
+      for(const model of data.data||[]){
+        if(model?.id&&!/image/i.test(model.id))ids.push(model.id);
+      }
+    }
+  }catch{}
+  return [...new Set(ids)];
+}
 const models=[
   {provider:'tongji',id:'DeepSeek-V4.1-Flash',url:'https://agi.tongji.edu.cn/v1/chat/completions',thinking:['auto','off','low','high','max']},
   {provider:'zhipu-coding',id:'glm-5.4',url:'https://open.bigmodel.cn/api/coding/paas/v4/chat/completions',thinking:['auto','low','high','max']},
-  // Local omp auth-gateway. Default @smol maps to DeepSeek; never default to
-  // omp's @default/@plan/@vision roles because they may resolve to GPT.
-  {provider:'omp',id:ompModelId,url:ompGatewayUrl,thinking:['auto','off','low','high','max'],local:true}
+  // Local omp auth-gateway: expose every gateway chat model and omp role.
+  // @smol stays the documented non-GPT default; GPT entries are selectable when the user wants them.
+  ...(await ompModelIds()).map(id=>({provider:'omp',id,url:ompGatewayUrl,thinking:['auto','off','low','high','max'],local:true}))
 ];
 const configured=model=>model.provider==='omp'||!!readKey(model.provider);
 const send=(ws,type,fields={})=>{if(ws.readyState===1)ws.send(JSON.stringify({type,...fields}))};

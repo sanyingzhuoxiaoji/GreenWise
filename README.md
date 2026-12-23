@@ -227,7 +227,7 @@ bun server.js
 | --- | --- | --- | --- |
 | `tongji` | `DeepSeek-V4.1-Flash` | `https://agi.tongji.edu.cn/v1/chat/completions` | `auto` / `off` / `low` / `high` / `max` |
 | `zhipu-coding` | `glm-5.4` | `https://open.bigmodel.cn/api/coding/paas/v4/chat/completions` | `auto` / `low` / `high` / `max` |
-| `omp` | `@smol`（默认，可设 `OMP_MODEL`） | `http://127.0.0.1:4000/v1/chat/completions`（本机 `omp auth-gateway`） | `auto` / `off` / `low` / `high` / `max` |
+| `omp` | 全部 omp 角色与模型（默认示例 `@smol`） | `http://127.0.0.1:4000/v1/chat/completions`（本机 `omp auth-gateway`） | `auto` / `off` / `low` / `high` / `max` |
 
 本机 OMP 网关（可选，与两个直连 token 方案共存）：
 
@@ -244,7 +244,7 @@ omp auth-gateway serve --bind=127.0.0.1:4000 --no-auth
 bun server.js
 ```
 
-GreenWise 的 `omp` provider 默认请求 `http://127.0.0.1:4000/v1/chat/completions`、模型 `@smol`（当前 omp 配置映射到 DeepSeek，不占用 GPT）。可用 `OMP_GATEWAY_URL` 覆盖网关地址、`OMP_MODEL` 覆盖角色（例如 `@tiny` 走 GLM）；**不要使用 `@default` / `@plan` / `@vision`**，这些角色可能解析为 GPT。网关启用认证时在前端填写 `omp auth-gateway token`，或设置 `OMP_GATEWAY_TOKEN` / `.local/omp.key`；`--no-auth` 仅限本机回环使用。
+GreenWise 的 `omp` provider 默认请求 `http://127.0.0.1:4000/v1/chat/completions`，启动时读取本机 gateway 的 `/v1/models` 并接入全部聊天模型，同时列出 `@smol`、`@tiny`、`@slow`、`@task`、`@commit`、`@default`、`@plan`、`@vision` 角色（`openai-codex/*`、`zhipu-coding-plan/*` 等；图片模型不进入聊天下拉）。默认示例为 `@smol`（当前映射 DeepSeek）；`OMP_GATEWAY_URL` 可覆盖网关地址，`OMP_MODEL` 可追加自定义角色/模型。**自动化测试只用非 GPT 条目；GPT 条目由用户在界面自行选择，可能产生费用。** 网关启用认证时在前端填写 `omp auth-gateway token`，或设置 `OMP_GATEWAY_TOKEN` / `.local/omp.key`；`--no-auth` 仅限本机回环使用。
 
 ### 6.4 启动独立评估服务
 
