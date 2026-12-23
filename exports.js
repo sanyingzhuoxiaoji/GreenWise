@@ -1,6 +1,5 @@
 import {Database} from 'bun:sqlite';
-import {readFileSync} from 'node:fs';
-import {join} from 'node:path';
+import {LABEL_ZH} from './memory.js';
 
 export function redact(value){
   return String(value).replace(/data:image\/[^;]+;base64,[\w+/=]+/gi,'[图片]')
@@ -27,12 +26,7 @@ export function journal(filename){
   };
 }
 const names={name:'名称',species:'种类',city:'地区',environment:'环境',stage:'生长阶段',note:'备注',notes:'备注',createdAt:'建立时间',updatedAt:'更新',type:'类别',date:'日期',action:'措施',title:'任务',status:'状态',dueDate:'到期',label:'候选类别',label_zh:'候选类别（中文）',confidence:'分类置信度',uncertain:'需要复核',time:'时间',content:'内容',description:'说明',location:'地点',done:'已完成'};
-let canonicalZh={};
-try{
-  const data=JSON.parse(readFileSync(join(import.meta.dir,'data','full_classes.json'),'utf8'));
-  canonicalZh=Object.fromEntries((data.classes||[]).filter(x=>x&&typeof x.code==='string').map(x=>[x.code,x.zh||x.code]));
-}catch{}
-const translated={...canonicalZh,bacterial_spot:'细菌性斑点病',early_blight:'早疫病',late_blight:'晚疫病',leaf_mold:'叶霉病',septoria:'斑枯病',mites:'二斑叶螨',target_spot:'靶斑病',yellow_curl:'黄化曲叶病毒病',mosaic:'花叶病毒病',healthy:'健康',watering:'浇水',fertilizing:'施肥',pruning:'修剪',repotting:'换盆',observation:'观察',other:'其他',pending:'待完成',done:'已完成'};
+const translated={...LABEL_ZH,watering:'浇水',fertilizing:'施肥',pruning:'修剪',repotting:'换盆',observation:'观察',other:'其他',pending:'待完成',done:'已完成'};
 Object.assign(names,{kind:'操作',due:'已到期',plantName:'植株',completedAt:'完成时间'});
 function details(info){
   return Object.entries(info).filter(([k,v])=>v!=null&&v!==''&&typeof v!=='object'&&!['id','plantId','photo','heatmap','top3','label_zh'].includes(k)).map(([k,v])=>{

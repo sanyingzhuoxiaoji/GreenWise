@@ -134,6 +134,12 @@ function receive(ws,raw){
     return send(ws,'error',{text:'图片格式不正确，请重新上传。'});
   if(m.crop!==undefined&&(typeof m.crop!=='string'||m.crop.length>30||(m.crop.trim()&&!/^[a-z][a-z0-9_]*$/.test(m.crop.trim().toLowerCase()))))
     return send(ws,'error',{text:'作物参数不正确，请重新选择。'});
+  const crop=typeof m.crop==='string'?m.crop.trim().toLowerCase():'';
+  if(crop){
+    const meta=visionMeta();
+    if(!meta.complete||!meta.crops.some(item=>item.code===crop))
+      return send(ws,'error',{text:'作物参数不正确，请重新选择。'});
+  }
   const plantId=m.plantId??null;
   if(plantId!==null&&(!Number.isSafeInteger(plantId)||!store.list().some(x=>x.id===plantId)))
     return send(ws,'error',{text:'档案不存在，请重新选择。'});

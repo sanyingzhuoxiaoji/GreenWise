@@ -2,14 +2,25 @@ import { Database } from 'bun:sqlite';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
-// Keep legacy tomato codes readable, and accept the 38 canonical multi-crop codes.
-const LEGACY_LABELS = ['bacterial_spot', 'early_blight', 'late_blight', 'leaf_mold', 'septoria', 'mites', 'target_spot', 'yellow_curl', 'mosaic', 'healthy'];
-let canonicalLabels = [];
-try {
-  const data = JSON.parse(readFileSync(join(import.meta.dir, 'data', 'full_classes.json'), 'utf8'));
-  canonicalLabels = (data.classes || []).map(item => item && item.code).filter(code => typeof code === 'string' && code);
-} catch {}
-const LABELS = [...new Set([...LEGACY_LABELS, ...canonicalLabels])];
+// Keep legacy tomato codes readable, and accept both V2 multi-crop and V3 field canonical codes.
+const LEGACY_ZH = {
+  bacterial_spot: '细菌性斑点病', early_blight: '早疫病', late_blight: '晚疫病', leaf_mold: '叶霉病',
+  septoria: '斑枯病', mites: '二斑叶螨', target_spot: '靶斑病', yellow_curl: '黄化曲叶病毒病',
+  mosaic: '花叶病毒病', healthy: '健康'
+};
+const LEGACY_LABELS = Object.keys(LEGACY_ZH);
+function classEntries(filename) {
+  try {
+    const data = JSON.parse(readFileSync(join(import.meta.dir, 'data', filename), 'utf8'));
+    return (data.classes || [])
+      .filter(item => item && typeof item.code === 'string' && item.code)
+      .map(item => [item.code, typeof item.zh === 'string' && item.zh ? item.zh : item.code]);
+  } catch { return []; }
+}
+const fullEntries = classEntries('full_classes.json');
+const fieldEntries = classEntries('field_classes.json');
+export const LABEL_ZH = Object.fromEntries([...Object.entries(LEGACY_ZH), ...fullEntries, ...fieldEntries]);
+const LABELS = [...new Set([...LEGACY_LABELS, ...fullEntries.map(([code]) => code), ...fieldEntries.map(([code]) => code)])];
 const LABEL_SET = new Set(LABELS);
 const RECORD_KINDS = ['watering', 'fertilizing', 'pruning', 'repotting', 'observation', 'other'];
 const RECORD_KIND_SET = new Set(RECORD_KINDS);

@@ -101,9 +101,10 @@ function renderCrops() {
 function renderVision() {
   visionEl.dataset.state = vision === true ? 'ready' : vision === false ? 'off' : 'unknown';
   const count = visionInfo && Number.isFinite(visionInfo.classes) ? visionInfo.classes : 0;
-  const multi = !!(visionInfo && typeof visionInfo.dir === 'string' && visionInfo.dir.includes('vision_multi'));
+  const family = visionInfo?.family;
+  const scope = family === 'field' ? '自然环境实验版' : family === 'tomato' ? '番茄' : '多作物';
   visionText.textContent = vision === true
-    ? `本地 CNN 已就绪 · ${multi ? `多作物 ${count || ''} 类` : `番茄 ${count || 10} 类`}叶片识别`.replace('  ', ' ')
+    ? `本地 CNN 已就绪 · ${scope}${count ? ` ${count} 类` : ''}叶片识别`
     : vision === false
       ? '本地 CNN 未就绪 · 照片暂无法诊断'
       : '视觉服务状态读取中…';
@@ -523,6 +524,11 @@ function renderDiagnose(body, data) {
   const conf = el('div', 'diag-conf', data.crop ? '模型置信度（全局）' : '模型置信度');
   conf.append(el('strong', '', pct(data.confidence)));
   main.append(conf);
+  if (data.crop && Number.isFinite(data.conditional_confidence)) {
+    const conditional = el('div', 'diag-conf', '仅在所选作物内的概率');
+    conditional.append(el('strong', '', pct(data.conditional_confidence)));
+    main.append(conditional);
+  }
   if (data.uncertain === true) {
     main.append(el('span', 'badge', '结果不确定 · 建议补拍清晰叶片或咨询农技人员'));
   }

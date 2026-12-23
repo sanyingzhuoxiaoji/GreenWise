@@ -12,6 +12,28 @@ export const python=process.env.GREENWISE_PYTHON||(existsSync(localPython)?local
 const requiredArtifacts=['best.pt','label_map.json','calibration.json','metrics.json','cases.json','case_library.npz'];
 const artifactPath=(dir,name)=>resolve(root,dir,name);
 const manifestCache=new Map();
+const cropZh={apple:'苹果',bean:'菜豆',corn:'玉米',cucumber:'黄瓜',grape:'葡萄',tomato:'番茄'};
+function readJson(path){
+  try{return JSON.parse(readFileSync(path,'utf8'))}catch{return null}
+}
+function dataCsvBasename(value){
+  if(typeof value!=='string'||!value.trim())return '';
+  return basename(value.trim().replaceAll('\\','/')).toLowerCase();
+}
+function visionFamily(dir,metrics=readJson(artifactPath(dir,'metrics.json'))){
+  const csv=metrics?.config?.data_csv??metrics?.data_csv;
+  if(dataCsvBasename(csv)==='field_split.csv')return 'field';
+  return isMultiArtifactDir(dir)?'multi':'tomato';
+}
+function visionBackbone(dir,metrics=readJson(artifactPath(dir,'metrics.json'))){
+  const configured=metrics?.config?.backbone??metrics?.backbone;
+  if(typeof configured==='string'&&configured.trim())return configured.trim();
+  const name=basename(resolve(root,dir)).toLowerCase();
+  if(name.includes('efficientnet'))return 'efficientnet_b0';
+  if(name.includes('resnet18'))return 'resnet18';
+  if(name.includes('dino'))return 'dinov2';
+  return 'resnet18';
+}
 function fileSha256(path){
   const hash=createHash('sha256');
   hash.update(readFileSync(path));
@@ -32,6 +54,7 @@ function manifestConsistent(dir){
     const data=JSON.parse(readFileSync(manifest,'utf8'));
     if(data?.schema!==1||!data.files||typeof data.files!=='object'||Array.isArray(data.files))return false;
     const files=data.files;
+    if(!Object.keys(files).length)return false;
     if(!requiredArtifacts.every(name=>Object.prototype.hasOwnProperty.call(files,name)))return false;
     for(const [name,meta] of Object.entries(files)){
       if(typeof name!=='string'||!name||name==='.'||name==='..'||name.includes('/')||name.includes('\\'))return false;
@@ -58,26 +81,29 @@ export const visionReady=()=>visionComplete(visionDir());
 export const visionCasesPath=()=>artifactPath(visionDir(),'cases.json');
 export function visionMeta(){
   const dir=visionDir();
+  const metrics=readJson(artifactPath(dir,'metrics.json'));
+  const family=visionFamily(dir,metrics);
+  const backbone=visionBackbone(dir,metrics);
   try{
     const data=JSON.parse(readFileSync(artifactPath(dir,'label_map.json'),'utf8'));
     const labels={};
     for(const item of data.classes||[])if(item&&typeof item.code==='string')labels[item.code]=item.zh||item.code;
-    const crops=new Map();
-    try{
-      const full=JSON.parse(readFileSync(join(root,'data/full_classes.json'),'utf8'));
-      for(const item of full.classes||[])if(item&&labels[item.code]){
-        const code=item.code.includes('__')?item.code.split('__')[0]:'tomato';
-        if(!crops.has(code))crops.set(code,item.crop_zh||item.crop||code);
-      }
-    }catch{}
-    if(!crops.size){
-      for(const code of Object.keys(labels)){
-        const crop=code.includes('__')?code.split('__')[0]:'tomato';
-        if(!crops.has(crop))crops.set(crop,crop==='tomato'?'番茄':crop);
-      }
+    const source=new Map();
+    const classFile=family==='field'?'field_classes.json':'full_classes.json';
+    for(const item of readJson(join(root,'data',classFile))?.classes||[]){
+      if(!item||typeof item.code!=='string')continue;
+      const crop=item.code.includes('__')?item.code.split('__')[0]:'tomato';
+      source.set(item.code,{crop,zh:item.crop_zh||cropZh[crop]||crop});
     }
-    return {dir,complete:visionComplete(dir),classes:Object.keys(labels).length,labels,crops:[...crops].map(([code,zh])=>({code,zh})).sort((a,b)=>a.code.localeCompare(b.code))};
-  }catch{return {dir,complete:false,classes:0,labels:{},crops:[]};}
+    const crops=new Map();
+    for(const code of Object.keys(labels)){
+      const hit=source.get(code);
+      if(hit){if(!crops.has(hit.crop))crops.set(hit.crop,hit.zh);continue}
+      const crop=code.includes('__')?code.split('__')[0]:'tomato';
+      if(!crops.has(crop))crops.set(crop,cropZh[crop]||crop);
+    }
+    return {dir,complete:visionComplete(dir),family,backbone,classes:Object.keys(labels).length,labels,crops:[...crops].map(([code,zh])=>({code,zh})).sort((a,b)=>a.code.localeCompare(b.code))};
+  }catch{return {dir,complete:false,family,backbone,classes:0,labels:{},crops:[]};}
 }
 // Normal and --evaluate services must never share a writable image directory:
 // each cleanup task only knows the records in its own SQLite database.
