@@ -2,7 +2,7 @@ import {spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {createInterface} from 'node:readline';
 import {existsSync,mkdirSync,mkdtempSync,readdirSync,readFileSync,statSync,unlinkSync} from 'node:fs';
-import {join,basename,resolve} from 'node:path';
+import {join,basename,relative,resolve} from 'node:path';
 
 const root=import.meta.dir;
 const localPython='D:/download/Miniconda3/envs/pytor/python.exe';
@@ -178,7 +178,8 @@ export async function upload(data){
   const bytes=Buffer.from(data.slice(data.indexOf(',')+1),'base64');
   if(bytes[0]!==255||bytes[1]!==216)throw Error('图片格式错误。');
   mkdirSync(imagesDirectory(),{recursive:true});
-  const path=`${imageDir}/${crypto.randomUUID()}.jpg`;
+  // The worker accepts only project-relative input, including for demo roots.
+  const path=relative(root,join(imagesDirectory(),`${crypto.randomUUID()}.jpg`)).replaceAll('\\','/');
   await Bun.write(resolve(root,path),bytes);
   return {path,url:publicImage(path)};
 }

@@ -23,12 +23,14 @@ const modelSel = $('#model'), levelSel = $('#level');
 const keysBtn = $('#keys'), resetBtn = $('#reset'), keybox = $('#keybox'), secret = $('#secret'), keyError = $('#keyError');
 const libraryEl = $('#library'), plantsEl = $('#plants'), dueEl = $('#due');
 const visionEl = $('#vision'), visionText = $('#visionText');
+const demoNote = $('#demoNote'), scopeEl = $('#scope'), scopeTitle = $('#scopeTitle'), scopeList = $('#scopeList');
+const cropInfo = $('#cropInfo');
 const menuBtn = $('#menu'), backdrop = $('#backdrop'), contextChip = $('#contextChip');
 const newPlantBtn = $('#newPlant'), libExamples = $('#libExamples');
 const photoInput = $('#photo'), attachBtn = $('#attach');
 const cropPick = $('#cropPick'), cropSel = $('#crop');
 
-let socket = null, connected = false, ready = false, busy = false, saving = false;
+let socket = null, connected = false, ready = false, busy = false, saving = false, demo = false;
 let current = null;
 let photo = '';
 let plants = [], due = [], vision = null, visionInfo = null, libraryLoaded = false;
@@ -69,9 +71,20 @@ function pct(v) {
   const n = v <= 1 ? v * 100 : v;
   return n.toFixed(1).replace(/\.0$/, '') + '%';
 }
+function isScoped() {
+  return !!(visionInfo && visionInfo.scoped === true);
+}
+function knownLabel(code) {
+  if (!isScoped()) return true;
+  const labels = visionInfo && visionInfo.labels;
+  return !labels || Object.prototype.hasOwnProperty.call(labels, code);
+}
 function labelName(code) {
   if (typeof code !== 'string' || !code) return '未知';
-  return (visionInfo && visionInfo.labels && visionInfo.labels[code]) || LABELS[code] || code;
+  const labels = visionInfo && visionInfo.labels;
+  if (labels && typeof labels[code] === 'string') return labels[code];
+  if (isScoped()) return '未知类别';
+  return LABELS[code] || code;
 }
 function fmtElapsed(ms) {
   const n = Number(ms);
@@ -81,41 +94,109 @@ function fmtElapsed(ms) {
 
 /* ---------- hint & vision ---------- */
 function defaultHint() {
-  if (vision === false) return '本地 CNN 尚未就绪，照片暂无法诊断，仍可文字咨询；结果仅供参考，不能替代专业诊断。';
-  return '照片仅在本机 CNN 做叶片辅助识别，不上传在线模型；结果仅供参考，不能替代专业诊断。';
+  if (vision === false) {
+    const raw = visionInfo && typeof visionInfo.error === 'string' ? visionInfo.error.trim() : '';
+    const err = raw ? `（${raw.length > 90 ? raw.slice(0, 90) + '…' : raw}）` : '';
+    return `本地 CNN 尚未就绪${err}，照片暂无法诊断；仍可文字咨询。`;
+  }
+  return '照片在本机分析，初筛不能代替确诊。';
 }
 function setHint(text, cls) {
   hint.textContent = text;
   hint.className = 'hint' + (cls ? ' ' + cls : '');
 }
 function resetHint() { setHint(defaultHint()); }
+function scopedClasses(cropCode) {
+  const labels = visionInfo && visionInfo.labels;
+  if (!labels) return [];
+  return Object.entries(labels)
+    .filter(([code]) => code.startsWith(cropCode + '__'))
+    .map(([code, zh]) => ({ code, zh }))
+    .sort((a, b) => Number(b.code.endsWith('__healthy')) - Number(a.code.endsWith('__healthy')));
+}
+function shortDisease(zh, cropZh) {
+  let name = typeof zh === 'string' ? zh.trim() : '';
+  if (cropZh && name.startsWith(cropZh)) name = name.slice(cropZh.length);
+  if (name === '健康叶片' || name === '健康') return '健康';
+  return name || (typeof zh === 'string' ? zh : '');
+}
+function updateCropInfo() {
+  if (!isScoped() || vision !== true) {
+    cropInfo.hidden = true;
+    cropInfo.textContent = '';
+    return;
+  }
+  const list = visionInfo && Array.isArray(visionInfo.crops) ? visionInfo.crops : [];
+  const selected = list.find(c => c.code === cropSel.value);
+  if (!selected) {
+    cropInfo.hidden = true;
+    cropInfo.textContent = '';
+    return;
+  }
+  const names = scopedClasses(selected.code).map(x => shortDisease(x.zh, selected.zh));
+  cropInfo.textContent = `已选${selected.zh || selected.code}，候选仅限：${names.join(' / ') || '该类'}`;
+  cropInfo.hidden = false;
+}
 function renderCrops() {
   const list = visionInfo && Array.isArray(visionInfo.crops) ? visionInfo.crops.filter(c => c && typeof c.code === 'string') : [];
   const previous = cropSel.value;
-  cropSel.replaceChildren(new Option('全部作物', ''));
-  for (const c of list) cropSel.append(new Option(c.zh || c.code, c.code));
+  const scoped = isScoped();
+  cropSel.replaceChildren(new Option(scoped ? '自动（全部）' : '全部作物', ''));
+  for (const c of list) {
+    const n = scoped ? scopedClasses(c.code).length : 0;
+    cropSel.append(new Option(scoped && n ? `${c.zh || c.code}（${n}类）` : (c.zh || c.code), c.code));
+  }
   cropSel.value = list.some(c => c.code === previous) ? previous : '';
   cropPick.hidden = !(vision === true && list.length > 1);
   cropSel.disabled = !ready || busy || saving || cropPick.hidden;
+  updateCropInfo();
+}
+function renderScope() {
+  const scoped = isScoped() && vision === true;
+  scopeEl.hidden = !scoped;
+  if (!scoped) return;
+  const crops = visionInfo && Array.isArray(visionInfo.crops) ? visionInfo.crops : [];
+  const count = visionInfo && Number.isFinite(visionInfo.classes) ? visionInfo.classes : 0;
+  scopeTitle.textContent = `当前支持范围：${crops.length} 种作物的 ${count} 个识别类别（含健康）`;
+  scopeList.replaceChildren();
+  for (const c of crops) {
+    const row = el('div', 'scope-row');
+    row.append(el('strong', '', c.zh || c.code));
+    row.append(el('span', '', scopedClasses(c.code).map(x => shortDisease(x.zh, c.zh)).join(' / ')));
+    scopeList.append(row);
+  }
+  const detail = '按已知作物缩小候选：' + crops.map(c => `${c.zh || c.code}（${scopedClasses(c.code).map(x => shortDisease(x.zh, c.zh)).join('、')}）`).join('；');
+  cropPick.title = detail;
+  cropSel.title = detail;
 }
 function renderVision() {
   visionEl.dataset.state = vision === true ? 'ready' : vision === false ? 'off' : 'unknown';
   const count = visionInfo && Number.isFinite(visionInfo.classes) ? visionInfo.classes : 0;
+  const crops = visionInfo && Array.isArray(visionInfo.crops) ? visionInfo.crops.length : 0;
   const family = visionInfo?.family;
-  const scope = family === 'field' ? '自然环境实验版' : family === 'tomato' ? '番茄' : '多作物';
-  visionText.textContent = vision === true
-    ? `本地 CNN 已就绪 · ${scope}${count ? ` ${count} 类` : ''}叶片识别`
-    : vision === false
-      ? '本地 CNN 未就绪 · 照片暂无法诊断'
-      : '视觉服务状态读取中…';
+  let text;
+  if (vision === true) {
+    if (isScoped()) text = `本地 CNN 初筛已就绪 · ${crops} 种作物的 ${count} 个识别类别`;
+    else {
+      const scope = family === 'field' ? '自然环境实验版' : family === 'tomato' ? '番茄' : '多作物';
+      text = `本地 CNN 已就绪 · ${scope}${count ? ` ${count} 类` : ''}叶片识别`;
+    }
+  } else {
+    text = vision === false ? '本地 CNN 未就绪 · 照片暂无法诊断' : '视觉服务状态读取中…';
+  }
+  const err = visionInfo && typeof visionInfo.error === 'string' ? visionInfo.error.trim() : '';
+  visionEl.title = vision === false ? err : '';
+  visionText.textContent = text;
   renderCrops();
+  renderScope();
 }
 
 /* ---------- controls ---------- */
 function update() {
   const connecting = socket && socket.readyState === 0;
-  statusEl.textContent = connecting ? '连接中' : !connected ? '已断开' : !ready ? '连接中' : busy ? '回答中' : current?.configured ? '已配置' : '待配置';
-  statusEl.className = ready && current?.configured ? (busy ? 'busy' : 'ok') : '';
+  statusEl.textContent = connecting ? '连接中' : !connected ? '已断开' : !ready ? '连接中' : busy ? '回答中' : demo ? '体验模式' : current?.configured ? '已配置' : '待配置';
+  statusEl.className = ready && (current?.configured || demo) ? (busy ? 'busy' : 'ok') : '';
+  keysBtn.hidden = demo;
   keysBtn.disabled = !ready || busy || saving;
   keysBtn.textContent = current?.configured ? '管理密钥' : '设置密钥';
   keysBtn.classList.toggle('configured', !!current?.configured);
@@ -366,7 +447,45 @@ function startTurn(text, imageData) {
   const body = el('div', 'turn-body');
   asst.append(head, body);
   thread.append(asst);
-  turn = { body, answerEl: null, planBox: null, abortedNote: false };
+  turn = { body, answerEl: null, planBox: null, abortedNote: false, outOfScopeReason: '' };
+}
+function renderBold(node) {
+  const raw = node.textContent || '';
+  if (!raw.includes('**')) return;
+  const frag = document.createDocumentFragment();
+  let i = 0;
+  while (i < raw.length) {
+    const start = raw.indexOf('**', i);
+    if (start < 0) { frag.append(document.createTextNode(raw.slice(i))); break; }
+    const end = raw.indexOf('**', start + 2);
+    if (end < 0) { frag.append(document.createTextNode(raw.slice(i))); break; }
+    if (end === start + 2) {
+      frag.append(document.createTextNode(raw.slice(i, end + 2)));
+      i = end + 2;
+      continue;
+    }
+    if (start > i) frag.append(document.createTextNode(raw.slice(i, start)));
+    const strong = document.createElement('strong');
+    strong.textContent = raw.slice(start + 2, end);
+    frag.append(strong);
+    i = end + 2;
+  }
+  node.replaceChildren(frag);
+}
+function suppressDuplicateReason(turn, reason) {
+  const norm = s => String(s || '').replace(/\s+/g, ' ').trim();
+  const target = norm(reason);
+  if (!target) return;
+  for (const node of turn.body.querySelectorAll('.answer-text')) {
+    const text = norm(node.textContent);
+    if (!text) continue;
+    if (text === target || (target.includes(text) && text.length >= 8)) { node.remove(); continue; }
+    const at = text.indexOf(target);
+    if (at >= 0) {
+      const rest = norm(text.slice(0, at) + ' ' + text.slice(at + target.length));
+      if (rest) node.textContent = rest; else node.remove();
+    }
+  }
 }
 function appendAnswer(text) {
   if (!turn || typeof text !== 'string' || !text) return;
@@ -476,7 +595,7 @@ function renderToolResult(item, m) {
     body.append(el('div', 'tool-error', msg || raw || '工具调用失败'));
     return;
   }
-  if (name === 'diagnose' && data && typeof data === 'object' && !Array.isArray(data) && data.label) {
+  if (name === 'diagnose' && data && typeof data === 'object' && !Array.isArray(data) && (data.label || data.out_of_scope === true)) {
     renderDiagnose(body, data);
     return;
   }
@@ -513,7 +632,30 @@ function renderToolResult(item, m) {
   const text = data === null ? raw : typeof data === 'string' ? data : JSON.stringify(data, null, 2);
   body.append(el('pre', 'tool-pre', text || '（无返回内容）'));
 }
+function renderOutOfScope(body, data) {
+  const wrap = el('div', 'diag-refuse');
+  const head = el('div', 'refuse-head');
+  head.append(el('span', 'badge warn', '超出当前支持范围'));
+  head.append(el('strong', '', '本次不做病害判断'));
+  wrap.append(head);
+  const reason = typeof data.reason === 'string' && data.reason.trim()
+    ? data.reason.trim()
+    : '这张照片未落入当前支持的作物与识别类别范围。';
+  if (turn) turn.outOfScopeReason = reason;
+  wrap.append(el('p', 'refuse-reason', reason));
+  const crops = visionInfo && Array.isArray(visionInfo.crops) ? visionInfo.crops.length : 0;
+  const count = visionInfo && Number.isFinite(visionInfo.classes) ? visionInfo.classes : 0;
+  const scopeText = isScoped() && crops && count
+    ? `${crops} 种作物的 ${count} 个识别类别（含健康）`
+    : '支持作物';
+  wrap.append(el('p', 'refuse-next', `请确认拍摄的是${scopeText}的单叶照片，或改选已知作物、补拍清晰叶片后重试；本次不生成候选、相似病例或保存建议。`));
+  body.append(wrap);
+}
 function renderDiagnose(body, data) {
+  if (data.out_of_scope === true || (isScoped() && typeof data.label === 'string' && !knownLabel(data.label))) {
+    renderOutOfScope(body, data);
+    return;
+  }
   const wrap = el('div', 'diag');
   const grid = el('div', 'diag-grid');
   const main = el('div', 'diag-main');
@@ -521,21 +663,25 @@ function renderDiagnose(body, data) {
   labelRow.append(document.createTextNode(labelName(data.label)));
   if (typeof data.label === 'string') labelRow.append(el('code', '', data.label));
   main.append(labelRow);
-  const conf = el('div', 'diag-conf', data.crop ? '模型置信度（全局）' : '模型置信度');
+  const conf = el('div', 'diag-conf', isScoped() ? '模型置信度（26 类全局）' : data.crop ? '模型置信度（全局）' : '模型置信度');
   conf.append(el('strong', '', pct(data.confidence)));
   main.append(conf);
   if (data.crop && Number.isFinite(data.conditional_confidence)) {
-    const conditional = el('div', 'diag-conf', '仅在所选作物内的概率');
+    const conditional = el('div', 'diag-conf', isScoped() ? '所选作物内条件概率（受选择影响）' : '仅在所选作物内的概率');
     conditional.append(el('strong', '', pct(data.conditional_confidence)));
     main.append(conditional);
   }
+  const badges = el('div', 'diag-badges');
+  badges.append(el('span', 'badge info', '本地 CNN 初筛 · 非确诊'));
   if (data.uncertain === true) {
-    main.append(el('span', 'badge', '结果不确定 · 建议补拍清晰叶片或咨询农技人员'));
+    badges.append(el('span', 'badge', '结果不确定 · 建议补拍清晰叶片或咨询农技人员'));
   }
   if (data.crop && data.crop.warning) {
-    main.append(el('span', 'badge', data.crop.warning));
+    badges.append(el('span', 'badge', String(data.crop.warning)));
   }
-  const top3 = Array.isArray(data.top3) ? data.top3.filter(x => x && typeof x === 'object') : [];
+  main.append(badges);
+  const top3 = (Array.isArray(data.top3) ? data.top3.filter(x => x && typeof x === 'object') : [])
+    .filter(t => typeof t.label !== 'string' || knownLabel(t.label));
   if (top3.length) {
     const bars = el('div', 'bars');
     for (const t of top3.slice(0, 3)) {
@@ -558,24 +704,24 @@ function renderDiagnose(body, data) {
     const fig = el('figure', 'diag-heat');
     const img = el('img');
     img.src = heat;
-    img.alt = 'Grad-CAM 关注区域热力图';
+    img.alt = 'Grad-CAM 关注区域热力图（模型关注区域，非确诊病斑）';
     img.loading = 'lazy';
     img.onerror = () => fig.remove();
-    fig.append(img, el('figcaption', '', '关注区域热力图'));
+    fig.append(img, el('figcaption', '', '热力图 · 模型关注区域'));
     grid.append(fig);
   }
   wrap.append(grid);
   if (data.similar && Array.isArray(data.similar.matches) && data.similar.matches.length) {
-    wrap.append(el('div', 'disclaimer', '相似标注病例：'));
+    wrap.append(el('div', 'disclaimer', '相似标注病例（来自训练集，仅作对照）：'));
     renderSimilar(wrap, data.similar.matches);
   } else if (typeof data.similar_error === 'string' && data.similar_error) {
     wrap.append(el('div', 'disclaimer', '相似病例暂不可用：' + data.similar_error));
   }
-  wrap.append(el('div', 'disclaimer', '仅作叶片辅助识别参考，不能替代专业诊断；诊断结果不会自动写入档案。'));
+  wrap.append(el('div', 'disclaimer', '以上为本地 CNN 初筛结果，仅作养护参考，不能替代专业诊断；热力图显示模型关注区域（非确诊病斑），相似病例为训练集标注样本，相似度不等于置信度。诊断结果不会自动写入档案。'));
   body.append(wrap);
 }
 function renderSimilar(body, matches) {
-  const list = matches.filter(x => x && typeof x === 'object');
+  const list = matches.filter(x => x && typeof x === 'object' && (typeof x.label !== 'string' || knownLabel(x.label)));
   if (!list.length) {
     body.append(el('pre', 'tool-pre', '没有找到相似病例。'));
     return;
@@ -621,9 +767,7 @@ function renderSources(body, list) {
     } else {
       card.append(el('span', 'source-title', titleText));
     }
-    if (typeof it.text === 'string' && it.text.trim()) {
-      card.append(el('p', 'source-text', it.text.trim()));
-    }
+    if (typeof it.text === 'string' && it.text.trim()) appendSourceText(card, it.text.trim());
     const foot = el('div', 'source-foot');
     if (url) {
       const a = el('a', '', '打开来源');
@@ -639,6 +783,27 @@ function renderSources(body, list) {
     wrap.append(card);
   }
   body.append(wrap);
+}
+function appendSourceText(card, text) {
+  const limit = 90;
+  if (text.length <= limit) {
+    card.append(el('p', 'source-text', text));
+    return;
+  }
+  const summary = el('p', 'source-text', text.slice(0, 72).replace(/\s+/g, ' ').trim() + '…');
+  const full = el('p', 'source-text source-full', text);
+  full.hidden = true;
+  const toggle = el('button', 'source-toggle', '展开全文');
+  toggle.type = 'button';
+  toggle.setAttribute('aria-expanded', 'false');
+  toggle.onclick = () => {
+    const open = full.hidden;
+    full.hidden = !open;
+    summary.hidden = open;
+    toggle.textContent = open ? '收起' : '展开全文';
+    toggle.setAttribute('aria-expanded', String(open));
+  };
+  card.append(summary, full, toggle);
 }
 function renderLinkCard(body, url, title) {
   const a = el('a', 'link-card');
@@ -710,6 +875,8 @@ function finish(state) {
       if (state) state.textContent = '已结束';
       card.querySelectorAll('button').forEach(b => { b.disabled = true; });
     }
+    if (turn.outOfScopeReason) suppressDuplicateReason(turn, turn.outOfScopeReason);
+    for (const node of turn.body.querySelectorAll('.answer-text')) renderBold(node);
     const hasAnswer = [...turn.body.querySelectorAll('.answer-text')].some(n => n.textContent.trim());
     const hasError = !!turn.body.querySelector('.notice.error');
     if (state === '已停止' && !hasAnswer && !hasError && !turn.abortedNote) {
@@ -771,8 +938,12 @@ function settings(models) {
 function handleMessage(m) {
   if (!m || typeof m !== 'object') return;
   if (m.type === 'ready') {
+    demo = m.demo === true;
+    document.body.classList.toggle('demo', demo);
+    demoNote.hidden = !demo;
     settings(m.models);
     ready = true;
+    if (!photo) resetHint();
     update();
     return;
   }
@@ -898,7 +1069,7 @@ composer.onsubmit = e => {
   if (!ready || saving || !current) return;
   const text = input.value.trim() || (photo ? '请根据照片给出养护建议。' : '');
   if (!text) return;
-  if (!current.configured) {
+  if (!current.configured && !demo) {
     keysBtn.click();
     return;
   }
@@ -968,6 +1139,9 @@ $('#remove').onclick = () => {
   resetHint();
   update();
   input.focus();
+};
+cropSel.onchange = () => {
+  updateCropInfo();
 };
 
 /* ---------- examples / drawer / reset ---------- */
