@@ -1,6 +1,7 @@
 // 知识库检索针对性功能测试。
 // 运行: bun knowledge/test.js
 // 回退算法测试: GREENWISE_DISABLE_BGE=1 bun knowledge/test.js
+import fs from 'node:fs';
 import { search, getSearchInfo } from './search.js';
 import { entries, LABEL_NAMES } from './entries.js';
 
@@ -27,7 +28,7 @@ function hasMatch(results, regex, topN = 5) {
 
 // 1. 知识库完整性
 check('条目数不少于 25', entries.length >= 25, `实际 ${entries.length}`);
-check('覆盖全部十类 label', Object.keys(LABEL_NAMES).every(l => entries.some(e => e.labels.includes(l))));
+check('覆盖全部 label', Object.keys(LABEL_NAMES).every(l => entries.some(e => e.labels.includes(l))));
 check('所有条目有 http(s) 原文链接', entries.every(e => /^https?:\/\//.test(e.url)));
 
 // 2. 返回契约
@@ -80,7 +81,7 @@ for (const [q, re, n] of relevance) {
   check(`相关性(${n}): ${q}`, hasMatch(r, re, n), titles(r));
 }
 
-// 4. 十类 label 检索
+// 4. 全部 label 检索
 const labelExpect = {
   bacterial_spot: /细菌性斑点/,
   early_blight: /早疫/,
@@ -97,6 +98,62 @@ for (const [label, re] of Object.entries(labelExpect)) {
   const r = await search('', label);
   check(`label=${label} 返回 3~5 条`, r.length >= 3 && r.length <= 5);
   check(`label=${label} 命中相关条目`, hasMatch(r, re, 3), titles(r));
+}
+
+// 4b. field-scope.json 的 18 类（六作物：两病 + 健康）检索
+const fieldScopePath = new URL('../field-scope.json', import.meta.url);
+const fieldScope = fs.existsSync(fieldScopePath) ? JSON.parse(fs.readFileSync(fieldScopePath, 'utf8')) : [];
+const fieldExpect = {
+  apple__healthy: /苹果.*健康/,
+  apple__rust: /苹果锈病/,
+  apple__scab: /苹果黑星病/,
+  bean__healthy: /菜豆.*健康/,
+  bean__halo_blight: /菜豆晕疫病/,
+  bean__rust: /菜豆锈病/,
+  corn__healthy: /玉米.*健康/,
+  corn__northern_leaf_blight: /玉米大斑病/,
+  corn__rust: /玉米锈病/,
+  cucumber__healthy: /黄瓜.*健康/,
+  cucumber__angular_leaf_spot: /黄瓜.*角斑病/,
+  cucumber__powdery_mildew: /黄瓜白粉病/,
+  grape__healthy: /葡萄.*健康/,
+  grape__black_rot: /葡萄黑腐病/,
+  grape__downy_mildew: /葡萄霜霉病/,
+  tomato__healthy: /番茄.*健康/,
+  tomato__early_blight: /番茄早疫病/,
+  tomato__leaf_mold: /番茄叶霉病/
+};
+if (fieldScope.length) {
+  check('field-scope 覆盖 18 类', fieldScope.length === 18, `实际 ${fieldScope.length}`);
+  check('field-scope 各类均有检索预期', fieldScope.every(code => Object.hasOwn(fieldExpect, code)));
+  for (const code of fieldScope) {
+    const r = await search('', code);
+    check(`field-scope label=${code} 返回 3~5 条`, r.length >= 3 && r.length <= 5);
+    check(`field-scope label=${code} 命中相关条目`, hasMatch(r, fieldExpect[code], 1), titles(r));
+  }
+}
+
+// 4c. 新增病种与健康类别的自然语言检索
+const fieldRelevance = [
+  ['苹果叶片上有黑色绒状霉层和疮痂斑', /苹果黑星病/, 2],
+  ['苹果叶背长出黄色毛状物，附近有桧柏', /苹果锈病/, 2],
+  ['菜豆叶片有水浸状小斑和宽黄绿色晕圈', /菜豆晕疫病/, 2],
+  ['豆角叶片背面有红褐色粉末状疱斑', /菜豆锈病/, 2],
+  ['玉米叶片长梭形灰褐色大斑，连阴雨有灰黑霉层', /玉米大斑病/, 2],
+  ['玉米叶片上有橘黄色隆起疱斑，散出铁锈色粉', /玉米锈病/, 2],
+  ['黄瓜叶片受叶脉限制的多角形水浸状病斑，有菌脓', /黄瓜.*角斑病/, 2],
+  ['黄瓜叶片上出现白色粉斑连片', /黄瓜白粉病/, 2],
+  ['葡萄叶片有浅褐色圆斑和黑色小点，果穗僵果', /葡萄黑腐病/, 2],
+  ['葡萄叶背有白色霜霉层，叶片有油渍状黄斑', /葡萄霜霉病/, 2],
+  ['苹果叶子健康没有病斑怎么观察', /苹果.*健康/, 2],
+  ['菜豆健康叶片长什么样', /菜豆.*健康/, 2],
+  ['玉米健康叶片怎么判断', /玉米.*健康/, 2],
+  ['黄瓜健康叶片日常观察', /黄瓜.*健康/, 2],
+  ['葡萄健康叶片怎么识别', /葡萄.*健康/, 2]
+];
+for (const [q, re, n] of fieldRelevance) {
+  const r = await search(q);
+  check(`相关性(${n}): ${q}`, hasMatch(r, re, n), titles(r));
 }
 
 // 5. label 加权：同一问题指定 label 后，对应条目应进入前 3

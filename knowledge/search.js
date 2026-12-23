@@ -8,7 +8,7 @@
 //      查询时通过 Python 子进程编码；可用 GREENWISE_PYTHON 指定解释器，否则依次尝试
 //      PYTHON、CONDA_PREFIX 与 PATH 中的 python/python3。
 //   3) 模型/缓存/Python 任一不可用时，自动回退到本地语义算法：
-//      概念同义词向量（覆盖病害、虫害、浇水、光照、温度、农药安全等 21 个概念）
+//      概念同义词向量（覆盖病害、虫害、作物、浇水、光照、温度、农药安全等概念）
 //      + 字符 n-gram TF-IDF 余弦 + 标题重叠度；不依赖外部模型与网络。
 //   4) 融合分数 = 0.45 * BM25 + 0.55 * 语义，再对 label 和问题意图做轻度加权。
 //
@@ -92,7 +92,20 @@ const SYNONYM_GROUPS = [
   ['安全间隔期', '安全间隔', '采收间隔'],
   ['复查', '复诊', '再观察', '回看'],
   ['农药', '打药', '用药', '喷药'],
-  ['预防', '防治', '防控']
+  ['预防', '防治', '防控'],
+  ['苹果', '苹果树'],
+  ['菜豆', '豆角', '芸豆', '四季豆'],
+  ['玉米', '苞米', '玉蜀黍'],
+  ['黄瓜', '青瓜'],
+  ['葡萄', '提子'],
+  ['锈病', '锈斑', '夏孢子堆', '锈孢子器'],
+  ['黑星病', '疮痂病', '黑点病'],
+  ['晕疫病', '细菌性晕疫病', '晕枯病'],
+  ['大斑病', '条斑病', '枯叶病'],
+  ['角斑病', '细菌性角斑病'],
+  ['白粉病', '白粉', '粉斑'],
+  ['黑腐病', '僵果'],
+  ['霜霉病', '霜霉', '白色霜霉层']
 ];
 
 function expandQuery(query) {
@@ -170,7 +183,20 @@ const CONCEPTS = [
   ['复查', '观察', '隔离', '记录', '扩展', '对比', '恢复', '新叶', '新根'],
   ['预防', '通风', '轮作', '防虫网', '黄板', '天敌', '生物防治', '综合防治'],
   ['修剪', '整枝', '打杈', '摘叶', '授粉', '熊蜂', '疏果', '打顶'],
-  ['风险', '天气', '降雨', '阴雨', '干旱', '闷热', '结露', '湿度高']
+  ['风险', '天气', '降雨', '阴雨', '干旱', '闷热', '结露', '湿度高'],
+  ['苹果', '苹果树', '苹果园'],
+  ['菜豆', '豆角', '芸豆', '四季豆'],
+  ['玉米', '苞米', '玉蜀黍'],
+  ['黄瓜', '青瓜'],
+  ['葡萄', '提子', '葡萄园'],
+  ['锈病', '锈斑', '夏孢子堆', '锈孢子器', '疱斑', '铁锈色'],
+  ['黑星病', '疮痂病', '黑点病', '绒状霉层'],
+  ['晕疫病', '晕圈', '菌脓', '水浸状'],
+  ['大斑病', '长梭形', '灰黑色霉层', '条斑病'],
+  ['角斑病', '多角形病斑', '白痕'],
+  ['白粉病', '白粉', '粉斑', '白色粉层'],
+  ['黑腐病', '僵果', '黑色小点'],
+  ['霜霉病', '霜霉', '白色霜霉层', '油渍状']
 ];
 
 function conceptVector(text) {
@@ -367,17 +393,30 @@ function normalizeScores(scores) {
 function resolveLabel(label) {
   let raw = String(label ?? '').trim();
   if (!raw) return null;
-  if (raw.includes('__')) raw = raw.slice(raw.lastIndexOf('__') + 2);
+  if (Object.hasOwn(LABEL_NAMES, raw)) return raw;
+  if (raw.includes('__')) {
+    const scoped = raw.replace(/__/g, '_');
+    if (Object.hasOwn(LABEL_NAMES, scoped)) return scoped;
+    raw = raw.slice(raw.lastIndexOf('__') + 2);
+    if (Object.hasOwn(LABEL_NAMES, raw)) return raw;
+  }
   const aliases = {
     septoria_leaf_spot: 'septoria',
     spider_mites: 'mites',
     yellow_leaf_curl_virus: 'yellow_curl',
-    mosaic_virus: 'mosaic'
+    mosaic_virus: 'mosaic',
+    '苹果赤星病': 'apple_rust',
+    '菜豆细菌性晕疫病': 'bean_halo_blight',
+    '黄瓜细菌性角斑病': 'cucumber_angular_leaf_spot'
   };
   if (aliases[raw]) raw = aliases[raw];
   if (Object.hasOwn(LABEL_NAMES, raw)) return raw;
+  if (/^(健康|无病|健康叶片)$/.test(raw)) return 'healthy';
   for (const [code, name] of Object.entries(LABEL_NAMES)) {
-    if (raw === name || raw.includes(name) || name.includes(raw)) return code;
+    if (raw === name) return code;
+  }
+  for (const [code, name] of Object.entries(LABEL_NAMES)) {
+    if (raw.includes(name) || name.includes(raw)) return code;
   }
   return null;
 }
@@ -385,7 +424,7 @@ function resolveLabel(label) {
 /**
  * 混合检索入口。
  * @param {string} query 用户问题（中文自然语言）
- * @param {string} label 可选：十类病害英文 label 或中文名，用于轻度加权
+ * @param {string} label 可选：病害/健康类别英文 label、field-scope 编码或中文名，用于轻度加权
  * @returns {Promise<Array<{title:string,text:string,url:string,score:number}>>} 3~5 条
  */
 export async function search(query, label = '') {
