@@ -346,7 +346,7 @@ M2 首轮实验记录（`artifacts/experiments/M2_efficientnet_b0*`，EfficientN
 D:\download\Miniconda3\envs\pytor\python.exe -B fetch_field.py --v31
 ```
 
-V3.1 是对既有样本的事后筛选，不是未见过的新盲测。用旧权重评估子集不能消除训练和验证阶段的标签污染。若宣称模型基于 V3.1 训练，须在确认标签和小类数量后重新训练、校准，并保留新的独立验证证据。
+V3.1 是对既有样本的事后筛选，不是未见过的新盲测。下面先列旧权重的子集复核，再列使用清理后清单重新训练的独立流程。两个版本的指标不能混用。
 
 在单独的 PowerShell 窗口显式试用 M2（模型产物和数据需在本地就绪；M1 可换为 `M1_resnet18_final`）。同一端口已有服务时先退出该服务。首次使用需要对应的 ImageNet 预训练权重缓存。退出并关闭此窗口后，常规启动仍按 V2、V1 的顺序选择。
 
@@ -370,6 +370,28 @@ python -B evaluation/rejection.py --per-class 1 --split-csv data/field_v31/field
 - `rejection.py` 默认按模型训练来源绑定；上面的显式覆盖用于事后复核。原 M1/M2 对应原始 `field_split.csv`，不是 V3.1 重新训练的权重。抽样和独立负例结果不可混为同一评估。
 - 原清单中的 24 对跨标签近重复共隔离 46 张。保留 5,482 张（3,618 / 563 / 1,301），葡萄叶斑病仅 58 / 9 / 20；原 53 张 PlantDoc 中排除 9 张重合候选后剩 44 张。直接取原 M2 逐图预测中的对应行，test 正确 935/1,301，external 正确 22/44，均未计网页门控。
 - M2 分层抽样 52 张 test，22 张在范围检查被拒，自动模式最终接受 26 张、正确 22 张；另一组 24 张负例误收 1 张。仍保留 V2 作为默认模型。后续仅在开发数据上校准范围阈值，不能据此抽样调整阈值再报盲测成绩。
+
+**V3.1：重训 M2 与冻结范围阈值**
+
+使用 PyTorch 环境、原始 `.cache/plantwild.zip`、`data/field_v31/` 和 `data/negative/`。以下 PowerShell 命令用于全新目录；若已有对应数据、参考库或权重，请复用，不要覆盖。网页仍默认使用 V2。
+
+```powershell
+$env:TORCH_HOME = "$PWD/.cache/torch"
+$common = @('--backbone','efficientnet_b0','--classes-json','data/field_v31/field_classes.json','--data','data/field_v31/field_split.csv','--device','cuda','--batch-size','32','--seed','42')
+python -B vision/train.py @common --mode dev --epochs 30 --patience 7 --freeze-epochs 3 --lr 1e-4 --head-lr 1e-3 --workers 2 --fresh --no-case-library --no-ood --artifacts artifacts/experiments/M2_v31_dev
+python -B evaluation/field_negatives.py
+python -B evaluation/field_ood.py
+python -B evaluation/field_negatives.py --holdout
+$env:GREENWISE_VISION_DIR = 'artifacts/experiments/M2_v31_final'
+python -B vision/train.py @common --mode final --workers 0 --lock artifacts/experiments/M2_v31_dev/dev_lock.json --ood-lock artifacts/experiments/M2_v31_ood/ood_lock.json --external data/field_v31/field_external.csv --artifacts $env:GREENWISE_VISION_DIR
+$env:GREENWISE_VISION_DEVICE = 'cpu'
+python -B evaluation/rejection.py --field-holdout --per-class 2 --output .cache/rejection_v31_new_control.json
+python -B evaluation/field_modes.py --device cpu --per-class 2 --seed 42
+```
+
+- 从训练图每类采 40 张构成 1,040 张参考库。基础质检后，用验证图和另外 15 种作物的开发负例选阈值：保留至少 90% 的合格验证图，在此约束下最大化平衡准确率。`--ood-lock` 在评估前核验划分、主干、种子、参考图归属及库文件；分类温度与置信阈值仍来自 `dev_lock.json`。
+- 563 张验证图与 150 张开发负例中，基础质检分别放行 543、144 张。固定同一参考库，阈值从 0.620 改为 0.479 后，正常放行从 316 增至 515，其他作物拦截从 82 降至 32。此处只衡量开发期范围检查，不包含诊断置信度。
+- `--field-holdout` 增加 60 张未参与选阈值的其他作物图片，与原 24 张负例分别统计。开发图和留出图均来自 PlantWild 官方训练来源，作物相同、图片分离；不能当作独立田间采集的泛化结果。`field_modes.py` 和 `rejection.py` 抽样方式不同，即使种子和数量相同也不能逐图对比。
 
 **V2 PlantVillage 最终结果**（修正 dHash 划分后从头重训，seed 42，15 轮，最佳 epoch 13）：
 
