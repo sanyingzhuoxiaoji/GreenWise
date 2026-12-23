@@ -20,6 +20,7 @@ Usage:
   python fetch_field.py                 # download + extract + freeze
   python fetch_field.py --no-download   # reuse .cache/plantwild.zip
   python fetch_field.py --resplit       # reuse extracted images/metadata
+  python fetch_field.py --v31           # build data/field_v31/ from frozen data/field_*
 """
 from __future__ import annotations
 
@@ -55,9 +56,11 @@ META_CSV = DATA_DIR / "field_metadata.csv"
 EXCLUDED_CSV = DATA_DIR / "field_excluded.csv"
 EXTERNAL_CSV = DATA_DIR / "field_external.csv"
 SOURCE_JSON = DATA_DIR / "field_source.json"
+V31_DIR = DATA_DIR / "field_v31"
 
 SEED = 42
 DHASH_THRESHOLD = 5
+CONFLICT_REASON = "cross_label_dhash_near_duplicate"
 PLANTWILD_DATASET = "uqtwei2/PlantWild"
 PLANTWILD_REVISION = "main"
 PLANTWILD_URL = (
@@ -317,12 +320,414 @@ def write_contact_sheets(meta: pd.DataFrame, n_per_class: int = 15) -> None:
     log(f"[人工抽查] 联系表已生成: {REVIEW_DIR}")
 
 
+def _rel_posix(path: Path, root: Path) -> str:
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def _read_frozen_csv(path: Path) -> pd.DataFrame:
+    if not path.is_file():
+        raise FileNotFoundError(f"缺少冻结清单: {path}")
+    return pd.read_csv(path, dtype=str, keep_default_na=False)
+
+
+def _is_v31_output(out_dir: Path) -> bool:
+    source = out_dir / "field_source.json"
+    if not source.is_file():
+        return False
+    try:
+        payload = json.loads(source.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return False
+    return isinstance(payload, dict) and payload.get("manifest") == "field_v31"
+
+
+def build_v31(root: Path = ROOT, data_dir: Path | None = None, out_dir: Path | None = None) -> dict:
+    """Build data/field_v31/ from frozen field manifests only (no download/extract).
+
+    Isolation policy:
+      * every cross-label dHash <= DHASH_THRESHOLD pair isolates both endpoints;
+      * all other rows keep their frozen split and labels;
+      * external rows are matched against the original full frozen metadata,
+        never only against the retained subset.
+    """
+    root = Path(root)
+    data_dir = Path(data_dir) if data_dir is not None else root / "data"
+    out_dir = Path(out_dir) if out_dir is not None else data_dir / "field_v31"
+    if out_dir.exists():
+        if not out_dir.is_dir():
+            raise FileExistsError(f"{out_dir} 已存在且不是目录，拒绝覆盖")
+        if any(out_dir.iterdir()) and not _is_v31_output(out_dir):
+            raise FileExistsError(
+                f"{out_dir} 已存在且不是 V3.1 产物（缺少 manifest=field_v31 的 field_source.json），拒绝覆盖"
+            )
+
+    meta = _read_frozen_csv(data_dir / "field_metadata.csv")
+    split = _read_frozen_csv(data_dir / "field_split.csv")
+    excluded = _read_frozen_csv(data_dir / "field_excluded.csv")
+    external = _read_frozen_csv(data_dir / "field_external.csv")
+    classes_text = (data_dir / "field_classes.json").read_text(encoding="utf-8")
+    classes_payload = json.loads(classes_text)
+    base_source_path = data_dir / "field_source.json"
+    base_source = json.loads(base_source_path.read_text(encoding="utf-8")) if base_source_path.is_file() else {}
+
+    meta_required = {
+        "path", "label", "split", "dhash", "md5", "group_id", "split_source",
+        "zip_crc32", "zip_size", "official_split",
+    }
+    missing = sorted(meta_required - set(meta.columns))
+    if missing:
+        raise ValueError(f"field_metadata.csv 缺少列: {missing}")
+    if set(split.columns) != {"path", "label", "split"}:
+        raise ValueError(f"field_split.csv 列不匹配: {list(split.columns)}")
+    if meta["path"].duplicated().any() or split["path"].duplicated().any():
+        raise ValueError("冻结清单存在重复 path")
+    if set(meta["path"]) != set(split["path"]):
+        raise ValueError("field_metadata.csv 与 field_split.csv 的 path 集合不一致")
+    merged = meta[["path", "label", "split"]].merge(
+        split, on="path", how="left", suffixes=("_meta", "_split"), validate="one_to_one"
+    )
+    if not ((merged["label_meta"] == merged["label_split"]) & (merged["split_meta"] == merged["split_split"])).all():
+        raise ValueError("field_metadata.csv 与 field_split.csv 的 label/split 不一致")
+
+    class_codes = [str(c["code"]) for c in classes_payload.get("classes", [])]
+    unknown = sorted(set(meta["label"]) - set(class_codes))
+    if unknown:
+        raise ValueError(f"field_metadata.csv 含未定义类别: {unknown}")
+
+    paths = meta["path"].tolist()
+    labels = meta["label"].tolist()
+    splits = meta["split"].tolist()
+    md5s = meta["md5"].tolist()
+    hashes = np.array([int(str(h), 16) for h in meta["dhash"]], dtype=np.uint64)
+
+    # 1) Global cross-label dHash near pairs over the original frozen set.
+    conflict_rows = []
+    for i in range(len(meta) - 1):
+        dist = fd._popcount64(hashes[i + 1:] ^ hashes[i])
+        for off in np.nonzero(dist <= DHASH_THRESHOLD)[0]:
+            j = i + 1 + int(off)
+            if labels[i] == labels[j]:
+                continue
+            if paths[i] <= paths[j]:
+                a, b = i, j
+            else:
+                a, b = j, i
+            distance = int(dist[off])
+            conflict_rows.append({
+                "path_a": paths[a],
+                "label_a": labels[a],
+                "split_a": splits[a],
+                "path_b": paths[b],
+                "label_b": labels[b],
+                "split_b": splits[b],
+                "dhash_distance": distance,
+                "exact_md5": bool(md5s[a] == md5s[b]),
+                "cross_split": bool(splits[a] != splits[b]),
+                "reason": CONFLICT_REASON,
+            })
+    conflict_rows.sort(key=lambda r: (r["path_a"], r["path_b"]))
+
+    isolated_matches: dict[str, list[dict]] = defaultdict(list)
+    for c in conflict_rows:
+        for side, other in (("a", "b"), ("b", "a")):
+            isolated_matches[c[f"path_{side}"]].append({
+                "path": c[f"path_{other}"],
+                "label": c[f"label_{other}"],
+                "split": c[f"split_{other}"],
+                "distance": c["dhash_distance"],
+                "exact": c["exact_md5"],
+            })
+
+    meta_by_path = meta.set_index("path")
+    field_isolated_rows = []
+    for path in sorted(isolated_matches):
+        row = meta_by_path.loc[path]
+        matches = sorted(isolated_matches[path], key=lambda m: m["path"])
+        field_isolated_rows.append({
+            "scope": "field",
+            "path": path,
+            "label": str(row["label"]),
+            "split": str(row["split"]),
+            "reason": CONFLICT_REASON,
+            "n_matches": len(matches),
+            "matched_paths": ";".join(m["path"] for m in matches),
+            "matched_labels": ";".join(m["label"] for m in matches),
+            "matched_splits": ";".join(m["split"] for m in matches),
+            "min_dhash_distance": min(m["distance"] for m in matches),
+            "exact_md5": any(m["exact"] for m in matches),
+            "cross_split": any(m["split"] != str(row["split"]) for m in matches),
+        })
+
+    isolated_field_paths = set(isolated_matches)
+    retained_meta = meta[~meta["path"].isin(isolated_field_paths)].reset_index(drop=True)
+    retained_paths = set(retained_meta["path"])
+    overlap = retained_paths & isolated_field_paths
+    if overlap:
+        raise RuntimeError(f"保留集与隔离表存在交叉: {len(overlap)}")
+    cross_label_near_retained = sum(
+        1 for c in conflict_rows if c["path_a"] in retained_paths and c["path_b"] in retained_paths
+    )
+    if cross_label_near_retained:
+        raise RuntimeError(f"保留集仍有跨标签近重复: {cross_label_near_retained}")
+
+    # 2) Record new field exclusions alongside the frozen excluded rows.
+    new_excluded = [
+        {
+            "source_path": r["path"],
+            "label": r["label"],
+            "reason": r["reason"],
+            "detail": f"{r['n_matches']} cross-label match(es): {r['matched_paths']}",
+        }
+        for r in field_isolated_rows
+    ]
+    excluded_out = pd.concat(
+        [excluded, pd.DataFrame(new_excluded, columns=list(excluded.columns))], ignore_index=True
+    )
+
+    # 3) External: compare all rows against the ORIGINAL full frozen metadata.
+    external_keep_idx = []
+    external_isolated_rows = []
+    for idx, row in external.iterrows():
+        ext_path = str(row["path"])
+        ext_label = str(row["label"])
+        image_path = Path(ext_path)
+        if not image_path.is_absolute():
+            image_path = root / image_path
+        if not image_path.is_file():
+            raise FileNotFoundError(f"外部图片不存在: {image_path}")
+        md5, dhash, _ = image_hashes(image_path)
+        dist = fd._popcount64(hashes ^ np.uint64(int(dhash, 16)))
+        near = set(int(i) for i in np.nonzero(dist <= DHASH_THRESHOLD)[0])
+        exact = {i for i, m in enumerate(md5s) if m == md5}
+        idxs = sorted(near | exact)
+        if not idxs:
+            external_keep_idx.append(idx)
+            continue
+        matches = sorted(
+            (
+                {
+                    "path": paths[i],
+                    "label": labels[i],
+                    "split": splits[i],
+                    "distance": int(dist[i]),
+                    "exact": bool(md5s[i] == md5),
+                }
+                for i in idxs
+            ),
+            key=lambda m: (m["path"], m["label"]),
+        )
+        exact_any = any(m["exact"] for m in matches)
+        external_isolated_rows.append({
+            "scope": "external",
+            "path": ext_path,
+            "label": ext_label,
+            "split": "",
+            "reason": "external_exact_duplicate" if exact_any else "external_dhash_near_duplicate",
+            "n_matches": len(matches),
+            "matched_paths": ";".join(m["path"] for m in matches),
+            "matched_labels": ";".join(m["label"] for m in matches),
+            "matched_splits": ";".join(m["split"] for m in matches),
+            "min_dhash_distance": min(m["distance"] for m in matches),
+            "exact_md5": exact_any,
+            "cross_split": False,
+        })
+    external_kept = external.loc[external_keep_idx].reset_index(drop=True)
+    if len(external_kept) + len(external_isolated_rows) != len(external):
+        raise RuntimeError("外部清单数量不守恒")
+
+    # 4) Audit tables and leakage checks.
+    conflict_cols = [
+        "path_a", "label_a", "split_a", "path_b", "label_b", "split_b",
+        "dhash_distance", "exact_md5", "cross_split", "reason",
+    ]
+    audit_cols = [
+        "scope", "path", "label", "split", "reason", "n_matches",
+        "matched_paths", "matched_labels", "matched_splits",
+        "min_dhash_distance", "exact_md5", "cross_split",
+    ]
+    audit_rows = field_isolated_rows + external_isolated_rows
+
+    groups_leak = int((retained_meta.groupby("group_id")["split"].nunique() > 1).sum())
+    md5_leaks = int((retained_meta.groupby(["label", "md5"])["split"].nunique() > 1).sum())
+    fp_leaks = int((retained_meta.groupby(["zip_crc32", "zip_size"])["split"].nunique() > 1).sum())
+
+    counts = retained_meta.groupby(["label", "split"]).size().unstack(fill_value=0)
+    for s in ("train", "val", "test"):
+        if s not in counts:
+            counts[s] = 0
+    counts = counts[["train", "val", "test"]]
+    counts_by_class_split = {
+        str(label): {s: int(row[s]) for s in ("train", "val", "test")}
+        for label, row in counts.iterrows()
+    }
+    totals_by_split = {s: int((retained_meta["split"] == s).sum()) for s in ("train", "val", "test")}
+    split_source_counts = {
+        str(k): int(v) for k, v in retained_meta["split_source"].value_counts().sort_index().items()
+    }
+
+    iso_field_df = pd.DataFrame(field_isolated_rows, columns=audit_cols)
+    iso_all_df = pd.DataFrame(audit_rows, columns=audit_cols)
+    isolated_by_class = (
+        {str(k): int(v) for k, v in iso_field_df["label"].value_counts().sort_index().items()}
+        if len(iso_field_df) else {}
+    )
+    isolated_by_split = (
+        {str(k): int(v) for k, v in iso_field_df["split"].value_counts().sort_index().items()}
+        if len(iso_field_df) else {}
+    )
+    isolated_external_by_class = (
+        {str(k): int(v) for k, v in iso_all_df[iso_all_df["scope"] == "external"]["label"].value_counts().sort_index().items()}
+        if len(iso_all_df) else {}
+    )
+    pair_counts = defaultdict(int)
+    for c in conflict_rows:
+        pair_counts["|".join(sorted((c["label_a"], c["label_b"])))] += 1
+    isolated_pairs_by_class_pair = {k: int(pair_counts[k]) for k in sorted(pair_counts)}
+
+    excluded_by_reason = {
+        str(k): int(v) for k, v in excluded_out["reason"].value_counts().sort_index().items()
+    }
+    external_excl_by_reason = {
+        str(k): int(v) for k, v in pd.Series([r["reason"] for r in external_isolated_rows], dtype=object).value_counts().sort_index().items()
+    } if external_isolated_rows else {}
+    external_labels = {
+        str(k): int(v) for k, v in external_kept["label"].value_counts().sort_index().items()
+    } if len(external_kept) else {}
+    external_excl_labels = (
+        {str(k): int(v) for k, v in pd.Series([r["label"] for r in external_isolated_rows], dtype=object).value_counts().sort_index().items()}
+        if external_isolated_rows else {}
+    )
+
+    source = {
+        "dataset": base_source.get("dataset", classes_payload.get("dataset", "PlantWild v1")),
+        "version": base_source.get("version", "v1"),
+        "revision": base_source.get("revision", PLANTWILD_REVISION),
+        "url": base_source.get("url", "https://huggingface.co/datasets/uqtwei2/PlantWild"),
+        "mirror_url": base_source.get("mirror_url", "https://hf-mirror.com/datasets/uqtwei2/PlantWild"),
+        "license": classes_payload.get("license", base_source.get("license", PLANTWILD_LICENSE)),
+        "license_url": classes_payload.get("license_url", base_source.get("license_url", PLANTWILD_LICENSE_URL)),
+        "zip_sha256": base_source.get("zip_sha256", PLANTWILD_SHA256),
+        "zip_size_bytes": base_source.get("zip_size_bytes", 2708493416),
+        "seed": classes_payload.get("seed", base_source.get("seed", SEED)),
+        "manifest": "field_v31",
+        "manifest_version": "v3.1",
+        "generated_from": {
+            "metadata": _rel_posix(data_dir / "field_metadata.csv", root),
+            "split": _rel_posix(data_dir / "field_split.csv", root),
+            "classes": _rel_posix(data_dir / "field_classes.json", root),
+            "excluded": _rel_posix(data_dir / "field_excluded.csv", root),
+            "external": _rel_posix(data_dir / "field_external.csv", root),
+        },
+        "dhash_threshold": DHASH_THRESHOLD,
+        "selected_classes": len(class_codes),
+        "class_codes": sorted(class_codes),
+        "selected_crops": sorted({
+            str(c.get("crop")) for c in classes_payload.get("classes", []) if c.get("crop")
+        }),
+        "n_images_original": int(len(meta)),
+        "n_images_kept": int(len(retained_meta)),
+        "n_images_isolated": int(len(field_isolated_rows)),
+        "n_excluded_original": int(len(excluded)),
+        "n_excluded": int(len(excluded_out)),
+        "excluded_by_reason": excluded_by_reason,
+        "counts_by_class_split": counts_by_class_split,
+        "totals_by_split": totals_by_split,
+        "split_source_counts": split_source_counts,
+        "audit": {
+            "conflicts_path": _rel_posix(out_dir / "field_conflicts.csv", root),
+            "isolated_path": _rel_posix(out_dir / "field_isolated.csv", root),
+            "reason": CONFLICT_REASON,
+            "n_conflict_pairs": int(len(conflict_rows)),
+            "n_conflict_pairs_cross_split": int(sum(1 for c in conflict_rows if c["cross_split"])),
+            "n_isolated_images": int(len(field_isolated_rows)),
+            "n_isolated_external": int(len(external_isolated_rows)),
+            "n_isolated_total": int(len(audit_rows)),
+            "isolated_by_class": isolated_by_class,
+            "isolated_by_split": isolated_by_split,
+            "isolated_pairs_by_class_pair": isolated_pairs_by_class_pair,
+            "isolated_external_by_class": isolated_external_by_class,
+            "label_changes": 0,
+            "policy": (
+                "Both endpoints of every cross-label dHash<=5 pair are isolated; "
+                "all other rows keep their frozen split and labels; "
+                "external rows are matched against the original full frozen metadata."
+            ),
+        },
+        "leakage_checks": {
+            "groups_spanning_multiple_splits": groups_leak,
+            "md5_cross_split_within_class": md5_leaks,
+            "zip_fingerprint_cross_split": fp_leaks,
+            "cross_label_dhash_near_pairs_original": int(len(conflict_rows)),
+            "cross_label_dhash_near_pairs_retained": int(cross_label_near_retained),
+            "cross_label_dhash_pairs_cross_split_original": int(
+                sum(1 for c in conflict_rows if c["cross_split"])
+            ),
+            "retained_isolated_overlap": int(len(overlap)),
+            "external_near_duplicates_kept": 0,
+            "unresolved_label_conflicts": 0,
+        },
+        "external": {
+            "path": _rel_posix(out_dir / "field_external.csv", root),
+            "source": "existing " + _rel_posix(data_dir / "field_external.csv", root),
+            "baseline": "original frozen " + _rel_posix(data_dir / "field_metadata.csv", root) + f" (all {len(meta)} rows)",
+            "n_original": int(len(external)),
+            "n": int(len(external_kept)),
+            "n_excluded": int(len(external_isolated_rows)),
+            "excluded_by_reason": external_excl_by_reason,
+            "labels": external_labels,
+            "excluded_labels": external_excl_labels,
+        },
+        "notes": [
+            "PlantWild v1 is a web-sourced dataset; it is not uniform field photography.",
+            "CC BY-NC-ND 4.0: keep attribution; do not redistribute modified originals in the course package.",
+            "V3.1 isolates both endpoints of every global cross-label dHash<=5 pair and external near-duplicates; original frozen manifests are unchanged.",
+            "All other rows keep their frozen split; small classes are recorded as-is and never rebalanced to satisfy old targets.",
+            "External rows were compared against the original full frozen metadata, not only the retained subset.",
+        ],
+    }
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "field_classes.json").write_text(classes_text, encoding="utf-8")
+    retained_meta.to_csv(out_dir / "field_metadata.csv", index=False, encoding="utf-8")
+    retained_meta[["path", "label", "split"]].to_csv(out_dir / "field_split.csv", index=False, encoding="utf-8")
+    excluded_out.to_csv(out_dir / "field_excluded.csv", index=False, encoding="utf-8")
+    external_kept.to_csv(out_dir / "field_external.csv", index=False, encoding="utf-8")
+    pd.DataFrame(conflict_rows, columns=conflict_cols).to_csv(
+        out_dir / "field_conflicts.csv", index=False, encoding="utf-8"
+    )
+    pd.DataFrame(audit_rows, columns=audit_cols).to_csv(
+        out_dir / "field_isolated.csv", index=False, encoding="utf-8"
+    )
+    (out_dir / "field_source.json").write_text(
+        json.dumps(source, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    log(
+        f"[V3.1] 保留 {len(retained_meta)} 张，隔离原图 {len(field_isolated_rows)} 张，"
+        f"冲突 {len(conflict_rows)} 对（跨划分 {source['audit']['n_conflict_pairs_cross_split']}），"
+        f"外部 {len(external_kept)}/{len(external)} 张"
+    )
+    log(f"[V3.1] 输出: {out_dir}")
+    return source
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Prepare PlantWild v1 for GreenWise V3")
     ap.add_argument("--no-download", action="store_true", help="不下载，使用已有 .cache/plantwild.zip")
     ap.add_argument("--resplit", action="store_true", help="复用已解压图片，仅重建清单")
     ap.add_argument("--skip-contact-sheets", action="store_true")
+    ap.add_argument(
+        "--v31",
+        action="store_true",
+        help="仅用现有冻结 data/field_* 生成 data/field_v31/（不下载/解压，不修改原清单）",
+    )
     args = ap.parse_args(argv)
+
+    if args.v31:
+        build_v31()
+        return 0
 
     if not args.resplit:
         download_zip(args.no_download)
