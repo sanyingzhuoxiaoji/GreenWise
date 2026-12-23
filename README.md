@@ -333,12 +333,45 @@ M2 首轮实验记录（`artifacts/experiments/M2_efficientnet_b0*`，EfficientN
 
 - 开发验证集（570 张）：accuracy 72.28%，macro-F1 69.55%；锁定校准 T=1.592、confidence threshold=0.481，验证 selective accuracy 78.95% @ coverage 80.00%。
 - 锁定后最终 test（1,312 张）：accuracy 71.57%，macro-F1 67.91%；较 M1 的 68.98% / 65.58% 提升。
-- PlantDoc 番茄 6 类外部集（53 张）：accuracy 49.06%，macro-F1 52.56%；低于 M1 的 52.83% / 57.26%，跨域兼容性变差。
+- 原 PlantDoc 番茄 6 类外部集（53 张）：accuracy 49.06%，macro-F1 52.56%。M2 比 M1 少答对 2 张；有图像与主集重合，不足以判断跨域能力的差异。
 - 锁定后病例库 3,646 张（仅 train），OOD 参考库 1,040 张、阈值 0.620；未用 test/external 重新训练或重新拟合阈值。
 - M0 旧 PlantVillage ResNet18 在同一 V3 番茄 6 类 291 张 test 子集上 accuracy 29.90%（6 类受限 30.93%）；M1 同子集 54.64%，M2 同子集 58.42%。
-- 目前暂停在 M2；M3（DINOv2）仅保留脚本 `vision/train_m3.py`，尚未下载权重或运行训练。
+- M3（DINOv2）未训练。M1/M2 已发布的历史 `final` 文件中部分训练超参数和早停字段记录的是评估进程默认值，复现请使用对应 `dev` 目录的 `metrics.json`。重新导出时必须使用与开发目录不同的输出目录。
 
-本轮最终结果（修正 dHash 划分后从头重训，seed 42，15 轮，最佳 epoch 13）：
+**V3.1 去重复核与 V3 试用**
+
+原冻结数据按类别分组，仍有跨标签近重复。下列命令仅读取已有 V3 数据，另写 `data/field_v31/`，不替换 M1/M2 的训练依据。按全局 dHash 汉明距离 ≤5 隔离冲突图双方，不自动改病名或挪动划分。外部照片对照隔离前的整个 PlantWild 主集查重。可据 `field_conflicts.csv` 和 `field_isolated.csv` 复核来源；相似图片不等于已确认同一种病。
+
+```powershell
+D:\download\Miniconda3\envs\pytor\python.exe -B fetch_field.py --v31
+```
+
+V3.1 是对既有样本的事后筛选，不是未见过的新盲测。用旧权重评估子集不能消除训练和验证阶段的标签污染。若宣称模型基于 V3.1 训练，须在确认标签和小类数量后重新训练、校准，并保留新的独立验证证据。
+
+在单独的 PowerShell 窗口显式试用 M2（模型产物和数据需在本地就绪；M1 可换为 `M1_resnet18_final`）。同一端口已有服务时先退出该服务。首次使用需要对应的 ImageNet 预训练权重缓存。退出并关闭此窗口后，常规启动仍按 V2、V1 的顺序选择。
+
+```powershell
+$env:GREENWISE_VISION_DIR='artifacts/experiments/M2_efficientnet_b0_final'
+$env:TORCH_HOME="$PWD\.cache\torch"
+bun --no-env-file server.js
+```
+
+实验版覆盖苹果、菜豆、玉米、黄瓜、葡萄、番茄。指定作物只改变候选范围，条件概率不代表全局置信度。如果指定作物和模型全局首选不同，先确认作物或补拍，不能把候选当成确诊。
+
+**复核命令**（项目根目录，使用 PyTorch 环境，先生成 V3.1；无需启动网页）：
+
+```powershell
+$env:GREENWISE_VISION_DIR='artifacts/experiments/M2_efficientnet_b0_final'
+python -B evaluation/field_modes.py --per-class 2 --seed 42
+python -B evaluation/rejection.py --per-class 1 --split-csv data/field_v31/field_split.csv --classes-json data/field_v31/field_classes.json --output .cache/rejection_m2_v31_sample.json
+```
+
+- `field_modes.py` 按类别抽样，分别统计 test 和 external；改用 `--full` 可检查全部保留样本。结果在 `.cache/field_modes/`。通过 quality 后只做一次诊断，复用未舍入的分类分数比较自动、正确指定及按作物代码排序循环错选三种模式。分类准确率分母为通过质检且成功诊断的图片；覆盖率分母为全部输入；接受后准确率只计未拒识结果。错误指定仅用于观察警告与误接受。
+- `rejection.py` 默认按模型训练来源绑定；上面的显式覆盖用于事后复核。原 M1/M2 对应原始 `field_split.csv`，不是 V3.1 重新训练的权重。抽样和独立负例结果不可混为同一评估。
+- 原清单中的 24 对跨标签近重复共隔离 46 张。保留 5,482 张（3,618 / 563 / 1,301），葡萄叶斑病仅 58 / 9 / 20；原 53 张 PlantDoc 中排除 9 张重合候选后剩 44 张。直接取原 M2 逐图预测中的对应行，test 正确 935/1,301，external 正确 22/44，均未计网页门控。
+- M2 分层抽样 52 张 test，22 张在范围检查被拒，自动模式最终接受 26 张、正确 22 张；另一组 24 张负例误收 1 张。仍保留 V2 作为默认模型。后续仅在开发数据上校准范围阈值，不能据此抽样调整阈值再报盲测成绩。
+
+**V2 PlantVillage 最终结果**（修正 dHash 划分后从头重训，seed 42，15 轮，最佳 epoch 13）：
 
 - 验证集：accuracy 99.36%，macro-F1 99.12%（8,166 张）。
 - 独立测试集：accuracy 99.42%，macro-F1 99.25%，weighted-F1 99.42%（8,142 张）；最低单类 F1 为 `tomato__early_blight` 0.9485，其余类别均 ≥0.96。
