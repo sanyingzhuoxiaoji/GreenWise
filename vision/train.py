@@ -1444,6 +1444,8 @@ def main(argv=None) -> int:
         lock, lock_weights = validate_final_lock(lock_path, classes, data_csv, architecture=args.backbone)
         ensure_final_output_dir(artifacts_dir, lock_path, lock_weights)
         provenance = load_dev_provenance(lock, lock_path, lock_weights)
+        # Sampling the reference bank must use the same seed as the locked run.
+        args.seed = provenance["config"]["seed"]
         log(
             f"[锁定] 校验通过: {args.lock} -> {rel_to_root(lock_weights)}；"
             f"继承训练配置/历史/early_stopped={provenance['early_stopped']}/"
