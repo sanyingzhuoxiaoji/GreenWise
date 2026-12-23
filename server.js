@@ -3,13 +3,16 @@ import {ChatError} from './chat.js';
 import {readKey,saveKey} from './keys.js';
 import {openMemory} from './memory.js';
 import {runAgent} from './agent.js';
-import {imageFile,imagesDirectory,cleanupOwnedImages,visionReady,visionMeta} from './vision.js';
+import {imageFile,imagesDirectory,cleanupOwnedImages,visionReady,visionMeta,demoDirectory} from './vision.js';
 import {calendar,journal,report} from './exports.js';
 
 process.chdir(import.meta.dir);
 const testing=process.argv.includes('--evaluate');
-const port=testing?7382:7381,host=`127.0.0.1:${port}`;
-const folder=testing?'eval-output':'.local';
+const demo=process.argv.includes('--demo');
+const port=demo?7383:testing?7382:7381,host=`127.0.0.1:${port}`;
+// --demo uses a throwaway folder under .cache: records, logs and images never
+// touch .local or the formal service's files.
+const folder=demo?demoDirectory():(testing?'eval-output':'.local');
 mkdirSync(folder,{recursive:true});
 const store=openMemory(`${folder}/plants.sqlite`);
 const audit=journal(`${folder}/events.sqlite`);
@@ -33,14 +36,19 @@ cleanupImages();
 setInterval(cleanupImages,6*3600000);
 // Each mode has its own image directory and database, so neither cleanup can
 // delete the other service's saved photos or heatmaps.
-const ompGatewayUrl=(process.env.OMP_GATEWAY_URL||'http://127.0.0.1:4000/v1/chat/completions').trim().replace(/\/+$/,'');
+const ompGatewayUrl=(demo?'http://127.0.0.1:4000/v1/chat/completions':(process.env.OMP_GATEWAY_URL||'http://127.0.0.1:4000/v1/chat/completions')).trim().replace(/\/+$/,'');
 const ompGatewayBase=ompGatewayUrl.replace(/\/v1\/chat\/completions$/,'');
 const ompRoles=['@smol','@tiny','@slow','@task','@commit','@default','@plan','@vision'];
 async function ompModelIds(){
   const ids=[];
-  const envModel=(process.env.OMP_MODEL||'').trim();
-  if(envModel)ids.push(envModel);
-  ids.push(...ompRoles);
+  if(demo){
+    // Demo only exposes @smol and the local gateway's public chat models.
+    ids.push('@smol');
+  }else{
+    const envModel=(process.env.OMP_MODEL||'').trim();
+    if(envModel)ids.push(envModel);
+    ids.push(...ompRoles);
+  }
   try{
     const response=await fetch(`${ompGatewayBase}/v1/models`,{signal:AbortSignal.timeout(2500)});
     if(response.ok){
@@ -52,18 +60,20 @@ async function ompModelIds(){
   }catch{}
   return [...new Set(ids)];
 }
-const models=[
+const ompModels=(await ompModelIds()).map(id=>({provider:'omp',id,url:ompGatewayUrl,thinking:['auto','off','low','high','max'],local:true}));
+const models=demo?ompModels:[
   {provider:'tongji',id:'DeepSeek-V4.1-Flash',url:'https://agi.tongji.edu.cn/v1/chat/completions',thinking:['auto','off','low','high','max']},
   {provider:'zhipu-coding',id:'glm-5.4',url:'https://open.bigmodel.cn/api/coding/paas/v4/chat/completions',thinking:['auto','low','high','max']},
   // Local omp auth-gateway: expose every gateway chat model and omp role.
   // @smol stays the documented non-GPT default; GPT entries are selectable when the user wants them.
-  ...(await ompModelIds()).map(id=>({provider:'omp',id,url:ompGatewayUrl,thinking:['auto','off','low','high','max'],local:true}))
+  ...ompModels
 ];
-const configured=model=>model.provider==='omp'||!!readKey(model.provider);
+const defaultModelIndex=demo?Math.max(0,models.findIndex(model=>model.provider==='omp'&&model.id==='@smol')):0;
+const configured=model=>model.provider==='omp'||(!demo&&!!readKey(model.provider));
 const send=(ws,type,fields={})=>{if(ws.readyState===1)ws.send(JSON.stringify({type,...fields}))};
 function library(ws){send(ws,'library',{plants:store.list(),due:store.due(),vision:visionReady(),visionInfo:visionMeta()})}
 function settings(ws){
-  send(ws,'ready',{models:models.map((model,i)=>({
+  send(ws,'ready',{...(demo?{demo:true}:{}),models:models.map((model,i)=>({
     provider:model.provider,id:model.id,thinking:model.thinking,vision:true,current:i===ws.data.index,
     thinkingLevel:ws.data.levels[i],configured:configured(model)
   }))});
@@ -81,7 +91,7 @@ function confirm(ws,signal,label,args){
 }
 async function respond(ws,input,key,plantId){
   const state=ws.data,model=models[state.index];
-  const group=testing&&['cnn','plain'].includes(input.group)?input.group:'full';
+  const group=demo?'full':testing&&['cnn','plain'].includes(input.group)?input.group:'full';
   const id=[model.provider,plantId,group].join(':');
   if(!state.histories.has(id))state.histories.set(id,{turns:[],summary:''});
   state.active=new AbortController();
@@ -115,6 +125,7 @@ function receive(ws,raw){
   }
   const model=models[s.index];
   if(m.type==='key'){
+    if(demo)return send(ws,'error',{text:'体验模式无需设置密钥。'});
     if(testing||m.provider!==model.provider)throw Error();
     saveKey(model.provider,m.key);
     for(const id of s.histories.keys())if(id.startsWith(model.provider+':'))s.histories.delete(id);
@@ -143,9 +154,11 @@ function receive(ws,raw){
   const plantId=m.plantId??null;
   if(plantId!==null&&(!Number.isSafeInteger(plantId)||!store.list().some(x=>x.id===plantId)))
     return send(ws,'error',{text:'档案不存在，请重新选择。'});
-  const key=model.provider==='omp'
-    ? (readKey(model.provider)||process.env.OMP_GATEWAY_TOKEN||'local')
-    : readKey(model.provider);
+  const key=demo
+    ? 'local'
+    : model.provider==='omp'
+      ? (readKey(model.provider)||process.env.OMP_GATEWAY_TOKEN||'local')
+      : readKey(model.provider);
   if(!key)return send(ws,'error',{text:'请先设置当前模型的 API Key。'});
   void respond(ws,m,key,plantId);
 }
@@ -154,7 +167,7 @@ Bun.serve({hostname:'127.0.0.1',port,idleTimeout:120,fetch(req,server){
   if(req.headers.get('host')!==host)return new Response(null,{status:403});
   const path=new URL(req.url).pathname;
   if(path==='/chat'&&req.headers.get('origin')===`http://${host}`&&server.upgrade(req,{data:{
-    index:0,levels:models.map(()=>'auto'),histories:new Map(),session:crypto.randomUUID()
+    index:defaultModelIndex,levels:models.map(()=>'auto'),histories:new Map(),session:crypto.randomUUID()
   }}))return;
   if(path==='/'||['/app.js','/app.css'].includes(path))return new Response(Bun.file(path==='/'?'index.html':path.slice(1)),{headers});
   if(path==='/logs')return audit.view();
