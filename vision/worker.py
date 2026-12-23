@@ -271,7 +271,10 @@ class VisionEngine:
                 self.ood_model = build_imagenet_backbone(self.device)
             except Exception as exc:
                 log(f"加载 ImageNet 范围外检测模型失败: {exc}")
-                return False
+                raise RuntimeError(
+                    "ImageNet 预训练权重不可用，无法完成范围外检测；"
+                    "请联网首次运行以下载权重，或预先准备 TORCH_HOME 缓存后重试。"
+                ) from exc
         self.ood_ref = emb / norms
         self.ood_threshold = threshold
         self._ood_mtime = mtime
@@ -312,7 +315,10 @@ class VisionEngine:
             return top1 in IMAGENET_LEAF_COMPATIBLE or mass >= 0.05
         except Exception as exc:
             log(f"ImageNet 范围外回退检测失败: {exc}")
-            return None
+            raise RuntimeError(
+                "ImageNet 预训练权重不可用，无法完成范围外检测；"
+                "请联网首次运行以下载权重，或预先准备 TORCH_HOME 缓存后重试。"
+            ) from exc
 
     def _assess(self, image) -> dict:
         info = assess_quality(image)
