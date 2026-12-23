@@ -527,6 +527,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--split", default="test", help="split.csv 中使用的划分，默认 test")
     parser.add_argument("--split-csv", default="", help="覆盖自动选择的数据清单（如 data/full_split.csv）")
     parser.add_argument("--classes-json", default="", help="覆盖自动选择的类别 JSON（如 data/full_classes.json）")
+    parser.add_argument("--field-holdout", action="store_true", help="额外评估未参与校准的其他作物叶片（仅六作物模型）")
     parser.add_argument("--output", default=str(DEFAULT_OUTPUT), help="输出 JSON 路径，默认 eval-output/rejection.json")
     args = parser.parse_args(argv)
     if args.per_class < 1:
@@ -550,6 +551,16 @@ def main(argv: list[str] | None = None) -> int:
         negative_rows = read_csv(NEGATIVE_CSV, ["path", "category", "url"])
         if not negative_rows:
             raise ValueError("拒识评估没有负例")
+        if args.field_holdout:
+            if manifest_label not in ("V3", "V3.1"):
+                raise ValueError("困难叶片负例仅适用于六作物自然环境模型")
+            holdout = read_csv(DATA_DIR / "field_ood_holdout/negatives.csv", ["path", "crop"])
+            if not holdout or any(not Path(row["path"]).is_relative_to("data/field_ood_holdout")
+                                  or ".." in Path(row["path"]).parts for row in holdout):
+                raise ValueError("困难叶片检查集为空或引用了非留出图片")
+            for row in holdout:
+                row["category"] = "field_holdout"
+            negative_rows.extend(holdout)
         declared_classes = _load_class_codes(classes_json) or list(CLASSES)
         _validate_selected_manifest(split_rows, declared_classes, model_codes, manifest_label)
     except (OSError, ValueError) as exc:
@@ -665,6 +676,7 @@ def main(argv: list[str] | None = None) -> int:
             "split_rows_total": len(split_rows),
             "test_rows_total": len(test_rows),
             "negative_rows_total": len(negative_rows),
+            "field_holdout": args.field_holdout,
             "normal_sampled": len(normal_items),
             "negative_sampled": len(negative_items),
             "classes": classes,

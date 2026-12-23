@@ -182,6 +182,18 @@ class MainBoundaryTest(_TempManifestsCase):
         _write_metrics(self.model_dir, "field_split.csv")
         self.assertEqual(self._run_main(), 1)
 
+    def test_development_negatives_cannot_substitute_for_holdout(self) -> None:
+        directory = self.data_dir / "field_ood_holdout"
+        directory.mkdir()
+        (directory / "negatives.csv").write_text(
+            "path,crop\ndata/field_ood_dev/images/banana/1.jpg,banana\n", encoding="utf-8"
+        )
+        self.assertEqual(self._run_main("--field-holdout"), 1)
+
+    def test_v2_must_not_reject_its_own_crops_as_field_negatives(self) -> None:
+        self.model_dir = self._fake_model(FULL_CODES, "data/full_split.csv")
+        self.assertEqual(self._run_main("--field-holdout"), 1)
+
     def test_empty_negatives_fail(self) -> None:
         self.negative_csv.write_text("path,category,url\n", encoding="utf-8")
         self.assertEqual(self._run_main(), 1)
