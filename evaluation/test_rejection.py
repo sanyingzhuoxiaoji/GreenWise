@@ -178,6 +178,20 @@ class MainBoundaryTest(_TempManifestsCase):
         self.assertFalse(output.exists())
         return code
 
+    def test_ambiguous_field_version_fails(self) -> None:
+        _write_metrics(self.model_dir, "field_split.csv")
+        self.assertEqual(self._run_main(), 1)
+
+    def test_empty_negatives_fail(self) -> None:
+        self.negative_csv.write_text("path,category,url\n", encoding="utf-8")
+        self.assertEqual(self._run_main(), 1)
+
+    def test_split_overlap_fails_before_inference(self) -> None:
+        code = FIELD_CODES[0]
+        with self.field_split.open("a", encoding="utf-8") as handle:
+            handle.write(f"img/{code}.jpg,{code},train\n")
+        self.assertEqual(self._run_main(), 1)
+
     def test_explicit_split_override_not_matching_model_fails(self) -> None:
         code = self._run_main("--split-csv", str(self.full_split))
         self.assertEqual(code, 1)

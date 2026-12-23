@@ -102,13 +102,6 @@ def _metrics_data_csv(model_dir: Path) -> str | None:
     return raw.strip().replace("\\", "/")
 
 
-def _metrics_data_basename(model_dir: Path) -> str | None:
-    normalized = _metrics_data_csv(model_dir)
-    if normalized is None:
-        return None
-    return Path(normalized).name.lower()
-
-
 def _validate_selected_manifest(
     rows: list[dict[str, str]],
     classes_codes: list[str],
@@ -142,20 +135,20 @@ def _model_manifest_binding(
     if not model_dir.is_dir():
         raise FileNotFoundError(f"模型目录不存在：{model_dir}")
     label_map_codes = _read_label_map_codes(model_dir)
-    basename = _metrics_data_basename(model_dir)
+    data_path = Path(_metrics_data_csv(model_dir) or "")
+    basename = data_path.name.lower()
     has_multi_codes = any("__" in code for code in label_map_codes)
 
     if basename == "field_split.csv":
-        raw = _metrics_data_csv(model_dir)
-        normalized = raw.replace("\\", "/") if raw else ""
-        parent = Path(normalized).parent.name.lower() if normalized else ""
+        parent = data_path.parent.name.lower()
         if parent == "field_v31":
             split_csv, classes_json = _v31_manifest_paths()
             label = "V3.1"
-        else:
-            # 既有 V3（M1/M2）仍绑定原冻结的 field 清单。
+        elif parent == "data":
             split_csv, classes_json = FIELD_SPLIT_CSV, FIELD_CLASSES_JSON
             label = "V3"
+        else:
+            raise ValueError("无法区分 V3 与 V3.1，请核实 metrics.json 中的 data_csv 目录")
         for path in (split_csv, classes_json):
             if not path.is_file():
                 raise FileNotFoundError(f"{label} 缺少数据清单或类别表：{path}")
@@ -555,6 +548,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         split_rows = read_csv(split_csv, ["path", "label", "split"])
         negative_rows = read_csv(NEGATIVE_CSV, ["path", "category", "url"])
+        if not negative_rows:
+            raise ValueError("拒识评估没有负例")
         declared_classes = _load_class_codes(classes_json) or list(CLASSES)
         _validate_selected_manifest(split_rows, declared_classes, model_codes, manifest_label)
     except (OSError, ValueError) as exc:
@@ -584,6 +579,10 @@ def main(argv: list[str] | None = None) -> int:
         for row in split_rows
         if row.get("path") and row.get("split", "").lower() != split_name
     }
+
+    if any(row["path"] in other_split_paths for row in test_rows):
+        print("评估图片路径与其他划分重合，拒绝评估", file=sys.stderr)
+        return 1
 
     rng = random.Random(args.seed)
     normal_items: list[dict] = []
