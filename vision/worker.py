@@ -59,21 +59,25 @@ from vision.common import (  # noqa: E402
     GradCAM,
     assess_quality,
     atomic_save_image,
+    backbone_feature_dim,
     build_imagenet_backbone,
     center_crop_rgb,
     imagenet_categories,
     content_digest,
     forward_features,
     image_to_tensor,
+    is_field_split_metrics,
     load_checkpoint,
     load_image_rgb,
     log,
     overlay_cam,
     rel_to_root,
+    resolve_backbone,
     resolve_project_path,
     safe_image_name,
     softmax_np,
     verify_artifact_manifest,
+    verify_manifest_entry,
 )
 
 import numpy as np  # noqa: E402
@@ -129,6 +133,74 @@ def _resolve_artifacts_dir() -> Path:
     return ROOT / "artifacts" / "vision"
 
 
+def _resolve_crop_indices(classes: list[str], crop: str) -> tuple[str, list[int]]:
+    prefix = str(crop).strip().lower().replace(" ", "_").replace("-", "_")
+    keep = [i for i, code in enumerate(classes) if code.lower().split("__", 1)[0] == prefix]
+    if not keep and prefix == "tomato" and all("__" not in code for code in classes):
+        keep = list(range(len(classes)))
+    if not keep:
+        raise ValueError(f"未知作物: {crop}")
+    return prefix, keep
+
+
+def _diagnose_probabilities(
+    classes: list[str],
+    labels_zh: dict[str, str],
+    logits,
+    temperature: float,
+    crop: str | None,
+    is_field_model: bool,
+) -> dict:
+    """Compute global/conditional probabilities and V3 crop-conflict metadata."""
+    logits = np.asarray(logits, dtype=np.float64)
+    global_probs = softmax_np(logits[None, :], temperature)[0]
+    global_top_idx = int(np.argmax(global_probs))
+    valid_idx = list(range(len(classes)))
+    conditional_probs = global_probs
+    crop_info = None
+    conflict = False
+    if crop:
+        prefix, keep = _resolve_crop_indices(classes, crop)
+        valid_idx = keep
+        conditional_probs = softmax_np(logits[keep][None, :], temperature)[0]
+        warning = (
+            "该作物在训练集中只有 1 个类别，条件概率恒为 100%，请以全局置信度为准"
+            if len(keep) == 1
+            else None
+        )
+        crop_info = {"code": prefix, "class_count": len(keep), "warning": warning}
+        if is_field_model:
+            g_idx = global_top_idx
+            g_label = classes[g_idx] if g_idx < len(classes) else str(g_idx)
+            g_zh = labels_zh.get(classes[g_idx], g_label) if g_idx < len(classes) else g_label
+            g_conf = round(float(global_probs[g_idx]), 4)
+            conflict = g_idx not in keep
+            crop_info["global_conflict"] = bool(conflict)
+            crop_info["global_label"] = g_label
+            crop_info["global_label_zh"] = g_zh
+            crop_info["global_confidence"] = g_conf
+            if conflict:
+                msg = (
+                    f"模型全局最高类别为 {g_zh}（全局置信度 {g_conf:.2%}），"
+                    f"与所选作物 {prefix} 不一致，结果已保留全局置信度并按所选作物计算条件分布"
+                )
+                crop_info["warning"] = msg if warning is None else warning + "；" + msg
+    cond_map = {idx: float(conditional_probs[pos]) for pos, idx in enumerate(valid_idx)}
+    order = sorted(valid_idx, key=lambda i: -float(global_probs[i]))
+    top_idx = int(order[0])
+    return {
+        "global_probs": global_probs,
+        "conditional_probs": conditional_probs,
+        "valid_idx": valid_idx,
+        "order": order,
+        "top_idx": top_idx,
+        "cond_map": cond_map,
+        "crop_info": crop_info,
+        "conflict": conflict,
+        "global_top_idx": global_top_idx,
+    }
+
+
 class VisionEngine:
     def __init__(self):
         self.device = self._pick_device()
@@ -154,7 +226,55 @@ class VisionEngine:
         self.ood_ref: np.ndarray | None = None
         self.ood_threshold = 0.75
         self._ood_mtime: int | None = None
+        self._ood_backbone: str | None = None
         self.imagenet_cats: list[str] | None = None
+        self.metrics: dict | None = None
+        self._metrics_mtime: int | None = None
+        self.backbone = "resnet18"
+        self.is_field_model = False
+
+    def _ensure_metadata(self) -> None:
+        """Read metrics.json without touching the classifier checkpoint."""
+        path = self.artifacts_dir / "metrics.json"
+        if not path.is_file():
+            raise RuntimeError("缺少模型元数据 metrics.json，无法确定模型主干")
+        mtime = path.stat().st_mtime_ns
+        if self.metrics is not None and self._metrics_mtime == mtime:
+            return
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8-sig"))
+            if not isinstance(payload, dict):
+                raise ValueError("顶层必须是 JSON 对象")
+            backbone = resolve_backbone(payload)
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            log(f"读取 metrics.json 失败: {exc}")
+            raise RuntimeError("模型元数据 metrics.json 损坏或主干无效，请重新生成产物") from exc
+        self.metrics = payload
+        self._metrics_mtime = mtime
+        self.backbone = backbone
+        self.is_field_model = is_field_split_metrics(payload)
+
+    def _ensure_ood_model(self) -> None:
+        """Load the ImageNet backbone matching metrics.config.backbone."""
+        self._ensure_metadata()
+        if self.ood_model is None or self._ood_backbone != self.backbone:
+            try:
+                model = build_imagenet_backbone(self.device, backbone=self.backbone)
+            except Exception as exc:
+                log(f"加载 ImageNet 范围外检测模型失败: {exc}")
+                raise RuntimeError(
+                    "ImageNet 预训练权重不可用，无法完成范围外检测；"
+                    "请联网首次运行以下载权重，或预先准备 TORCH_HOME 缓存后重试。"
+                ) from exc
+            self.ood_model = model
+            self._ood_backbone = self.backbone
+            self.imagenet_cats = None
+        if self.imagenet_cats is None:
+            try:
+                self.imagenet_cats = imagenet_categories(self.backbone)
+            except Exception as exc:
+                log(f"加载 ImageNet 类别表失败: {exc}")
+                raise RuntimeError("无法加载 ImageNet 类别表，请检查 torchvision 版本或权重缓存") from exc
 
     @staticmethod
     def _pick_device():
@@ -167,6 +287,7 @@ class VisionEngine:
 
     # -- lazy artifact loading (allows worker to start before training finishes) --
     def _ensure_model(self) -> None:
+        self._ensure_metadata()
         if not _artifacts_complete(self.artifacts_dir):
             raise RuntimeError("视觉模型产物不完整（训练可能仍在收尾），请等待训练完成或切换完整模型")
         if not self.best_pt.is_file():
@@ -180,6 +301,7 @@ class VisionEngine:
             and self._model_mtime == mtime
             and self._label_mtime == label_mtime
             and self._calibration_mtime == calibration_mtime
+            and self._metrics_mtime == (self.artifacts_dir / "metrics.json").stat().st_mtime_ns
         ):
             return
         try:
@@ -187,9 +309,17 @@ class VisionEngine:
         except Exception as exc:
             log(f"加载权重失败 {self.best_pt.name}: {exc}")
             raise RuntimeError("视觉模型权重无法加载，请重新训练") from exc
+        ckpt_backbone = str(ckpt.get("architecture") or ckpt.get("arch") or "resnet18").strip().lower()
+        if ckpt_backbone != self.backbone:
+            raise RuntimeError(
+                f"权重主干 {ckpt_backbone} 与 metrics.json 主干 {self.backbone} 不一致，请重新生成产物"
+            )
         if self.gradcam is not None:
             self.gradcam.close()
         self.classes = list(ckpt.get("classes", CLASSES))
+        metrics_classes = self.metrics.get("classes") if isinstance(self.metrics, dict) else None
+        if isinstance(metrics_classes, list) and metrics_classes and [str(x) for x in metrics_classes] != self.classes:
+            raise RuntimeError("metrics.json 类别顺序与权重不一致，请重新生成产物")
         try:
             label_map = json.loads(self.label_map_path.read_text(encoding="utf-8-sig"))
             label_codes = [
@@ -225,6 +355,7 @@ class VisionEngine:
         )
 
     def _ensure_cases(self) -> None:
+        self._ensure_metadata()
         if not self.case_npz.is_file():
             raise RuntimeError("病例库尚未生成，请先完成训练")
         mtime = self.case_npz.stat().st_mtime_ns
@@ -238,8 +369,15 @@ class VisionEngine:
         except Exception as exc:
             log(f"加载病例库失败: {exc}")
             raise RuntimeError("病例库文件无法读取，请重新生成") from exc
+        expected_dim = backbone_feature_dim(self.backbone)
         if emb.ndim != 2 or emb.shape[0] != len(paths) or len(paths) != len(labels):
             raise RuntimeError("病例库文件格式不正确，请重新生成")
+        if emb.shape[1] != expected_dim:
+            raise RuntimeError(
+                f"病例库特征维度 {emb.shape[1]} 与模型主干 {self.backbone}（{expected_dim} 维）不匹配，请重新生成"
+            )
+        if not np.isfinite(emb).all():
+            raise RuntimeError("病例库特征包含无效数值，请重新生成")
         norms = np.linalg.norm(emb, axis=1, keepdims=True)
         norms[norms == 0] = 1.0
         self.case_emb = emb / norms
@@ -250,75 +388,69 @@ class VisionEngine:
 
     def _ensure_ood(self) -> bool:
         """Load the ImageNet leaf reference bank when available."""
+        self._ensure_metadata()
         if not self.ood_npz.is_file():
             return False
         mtime = self.ood_npz.stat().st_mtime_ns
-        if self.ood_ref is not None and self._ood_mtime == mtime:
+        if self.ood_ref is not None and self._ood_mtime == mtime and self._ood_backbone == self.backbone:
             return True
+        manifest_ok = verify_manifest_entry(self.artifacts_dir, self.ood_npz.name)
+        if manifest_ok is False:
+            log("范围外参考库与 manifest.json 校验不一致")
+            raise RuntimeError("范围外参考库 ood_reference.npz 与产物清单校验失败，请重新生成产物")
         try:
             with np.load(self.ood_npz, allow_pickle=False) as data:
                 emb = np.asarray(data["embeddings"], dtype=np.float32)
                 threshold = float(data["threshold"][0]) if "threshold" in data.files else 0.75
         except Exception as exc:
             log(f"加载范围外参考库失败: {exc}")
-            return False
-        if emb.ndim != 2 or emb.shape[0] == 0:
-            return False
+            raise RuntimeError("范围外参考库 ood_reference.npz 损坏，请重新生成产物") from exc
+        expected_dim = backbone_feature_dim(self.backbone)
+        if emb.ndim != 2 or emb.shape[0] == 0 or emb.shape[1] != expected_dim:
+            raise RuntimeError(
+                f"范围外参考库特征维度 {emb.shape[1] if emb.ndim == 2 else '无效'} 与模型主干 "
+                f"{self.backbone}（{expected_dim} 维）不匹配，请重新生成产物"
+            )
+        if not np.isfinite(emb).all() or not np.isfinite(threshold):
+            raise RuntimeError("范围外参考库包含无效数值，请重新生成产物")
+        self._ensure_ood_model()
         norms = np.linalg.norm(emb, axis=1, keepdims=True)
         norms[norms == 0] = 1.0
-        if self.ood_model is None:
-            try:
-                self.ood_model = build_imagenet_backbone(self.device)
-            except Exception as exc:
-                log(f"加载 ImageNet 范围外检测模型失败: {exc}")
-                raise RuntimeError(
-                    "ImageNet 预训练权重不可用，无法完成范围外检测；"
-                    "请联网首次运行以下载权重，或预先准备 TORCH_HOME 缓存后重试。"
-                ) from exc
         self.ood_ref = emb / norms
         self.ood_threshold = threshold
         self._ood_mtime = mtime
-        log(f"已加载范围外参考库: {len(emb)} 张, threshold={threshold}")
+        self._ood_backbone = self.backbone
+        log(f"已加载范围外参考库: {len(emb)} 张, backbone={self.backbone}, threshold={threshold}")
         return True
 
     def _ood_similarity(self, image) -> float | None:
         if not self._ensure_ood():
             return None
-        try:
-            cropped = center_crop_rgb(image)
-            tensor = image_to_tensor(cropped).unsqueeze(0).to(self.device)
-            with torch.inference_mode():
-                feat = forward_features(self.ood_model, tensor)
-                feat = torch.nn.functional.normalize(feat.float(), dim=1)
-            query = feat.float().cpu().numpy()[0]
-            return float((self.ood_ref @ query).max())
-        except Exception as exc:
-            log(f"范围外检测失败，回退到基础质量检查: {exc}")
-            return None
+        cropped = center_crop_rgb(image)
+        tensor = image_to_tensor(cropped).unsqueeze(0).to(self.device)
+        with torch.inference_mode():
+            feat = forward_features(self.ood_model, tensor)
+            feat = torch.nn.functional.normalize(feat.float(), dim=1)
+        query = feat.float().cpu().numpy()[0]
+        if query.shape[0] != self.ood_ref.shape[1]:
+            raise RuntimeError(
+                f"范围外检测特征维度 {query.shape[0]} 与参考库 {self.ood_ref.shape[1]} 不匹配，请重新生成产物"
+            )
+        return float((self.ood_ref @ query).max())
 
     def _imagenet_plant_like(self, image) -> bool | None:
         """Fallback before the OOD reference bank exists: ImageNet plant prior."""
-        try:
-            if self.ood_model is None:
-                self.ood_model = build_imagenet_backbone(self.device)
-            if self.imagenet_cats is None:
-                self.imagenet_cats = imagenet_categories()
-            cropped = center_crop_rgb(image)
-            tensor = image_to_tensor(cropped).unsqueeze(0).to(self.device)
-            with torch.inference_mode():
-                probs = torch.softmax(self.ood_model(tensor)[0].float(), dim=0).cpu().numpy()
-            top5 = np.argsort(-probs)[:5]
-            top1 = self.imagenet_cats[int(top5[0])].lower()
-            mass = float(sum(probs[int(i)] for i in top5 if self.imagenet_cats[int(i)].lower() in IMAGENET_LEAF_COMPATIBLE))
-            info = {"imagenet_top1": top1, "imagenet_plant_mass": round(mass, 4)}
-            log(f"范围外回退检测: {info}")
-            return top1 in IMAGENET_LEAF_COMPATIBLE or mass >= 0.05
-        except Exception as exc:
-            log(f"ImageNet 范围外回退检测失败: {exc}")
-            raise RuntimeError(
-                "ImageNet 预训练权重不可用，无法完成范围外检测；"
-                "请联网首次运行以下载权重，或预先准备 TORCH_HOME 缓存后重试。"
-            ) from exc
+        self._ensure_ood_model()
+        cropped = center_crop_rgb(image)
+        tensor = image_to_tensor(cropped).unsqueeze(0).to(self.device)
+        with torch.inference_mode():
+            probs = torch.softmax(self.ood_model(tensor)[0].float(), dim=0).cpu().numpy()
+        top5 = np.argsort(-probs)[:5]
+        top1 = self.imagenet_cats[int(top5[0])].lower()
+        mass = float(sum(probs[int(i)] for i in top5 if self.imagenet_cats[int(i)].lower() in IMAGENET_LEAF_COMPATIBLE))
+        info = {"imagenet_top1": top1, "imagenet_plant_mass": round(mass, 4)}
+        log(f"范围外回退检测: {info}")
+        return top1 in IMAGENET_LEAF_COMPATIBLE or mass >= 0.05
 
     def _assess(self, image) -> dict:
         info = assess_quality(image)
@@ -348,41 +480,19 @@ class VisionEngine:
         info = self._assess(image)
         return {"ok": True, **info}
 
-    def op_diagnose(self, rel_path: str, crop: str | None = None) -> dict:
-        path = resolve_project_path(rel_path)
-        image = load_image_rgb(path, max_side=1024)
-        quality = self._assess(image)
-        if not quality["pass"]:
-            raise ValueError(f"照片质检未通过：{quality['reason']}。请重新拍摄清晰的植物叶片照片")
-        self._ensure_model()
-
-        cropped = center_crop_rgb(image)
-        tensor = image_to_tensor(cropped).unsqueeze(0).to(self.device)
-        with torch.inference_mode():
-            logits = self.model(tensor).float().cpu().numpy()[0]
-        global_probs = softmax_np(logits[None, :], self.temperature)[0]
-        valid_idx = list(range(len(self.classes)))
-        conditional_probs = global_probs
-        crop_info = None
-        if crop:
-            prefix = str(crop).strip().lower().replace(" ", "_").replace("-", "_")
-            keep = [i for i, code in enumerate(self.classes) if code.lower().split("__", 1)[0] == prefix]
-            if not keep and prefix == "tomato" and all("__" not in code for code in self.classes):
-                keep = list(range(len(self.classes)))
-            if not keep:
-                raise ValueError(f"未知作物: {crop}")
-            valid_idx = keep
-            conditional_probs = softmax_np(logits[keep][None, :], self.temperature)[0]
-            crop_info = {
-                "code": prefix,
-                "class_count": len(keep),
-                "warning": "该作物在训练集中只有 1 个类别，条件概率恒为 100%，请以全局置信度为准"
-                if len(keep) == 1
-                else None,
-            }
-        cond_map = {idx: float(conditional_probs[pos]) for pos, idx in enumerate(valid_idx)}
-        order = sorted(valid_idx, key=lambda i: -float(global_probs[i]))
-        top_idx = int(order[0])
+    def classify_logits(self, logits, crop: str | None = None) -> dict:
+        """Turn 1-D unscaled model logits into diagnosis fields shared with offline evaluation."""
+        logits = np.asarray(logits, dtype=np.float64)
+        if logits.ndim != 1:
+            raise ValueError("logits 必须是一维数组")
+        plan = _diagnose_probabilities(
+            self.classes, self.labels_zh, logits, self.temperature, crop, self.is_field_model
+        )
+        global_probs = plan["global_probs"]
+        cond_map = plan["cond_map"]
+        order = plan["order"]
+        top_idx = plan["top_idx"]
+        crop_info = plan["crop_info"]
         confidence = float(global_probs[top_idx])
         conditional_confidence = cond_map[top_idx]
         label = self.classes[top_idx] if top_idx < len(self.classes) else str(top_idx)
@@ -399,7 +509,39 @@ class VisionEngine:
 
         top3 = [item_for(int(i)) for i in order[:3]]
         distribution = [item_for(int(i)) for i in order]
-        uncertain = bool(confidence < self.threshold or not quality["pass"] or (crop_info and crop_info["warning"]))
+        uncertain = bool(confidence < self.threshold or (crop_info and crop_info["warning"]))
+        result = {
+            "label": label,
+            "label_zh": self.labels_zh.get(label, label),
+            "confidence": round(confidence, 4),
+            "conditional_confidence": round(conditional_confidence, 4),
+            "uncertain": uncertain,
+            "top3": top3,
+            "distribution": distribution,
+            "crop": crop_info,
+            "threshold": round(self.threshold, 3),
+        }
+        if crop_info is not None and self.is_field_model:
+            result["global_label"] = crop_info["global_label"]
+            result["global_label_zh"] = crop_info["global_label_zh"]
+            result["global_confidence"] = crop_info["global_confidence"]
+        return result
+
+    def op_diagnose(self, rel_path: str, crop: str | None = None, *, include_logits: bool = False) -> dict:
+        path = resolve_project_path(rel_path)
+        image = load_image_rgb(path, max_side=1024)
+        quality = self._assess(image)
+        if not quality["pass"]:
+            raise ValueError(f"照片质检未通过：{quality['reason']}。请重新拍摄清晰的植物叶片照片")
+        self._ensure_model()
+
+        cropped = center_crop_rgb(image)
+        tensor = image_to_tensor(cropped).unsqueeze(0).to(self.device)
+        with torch.inference_mode():
+            logits = self.model(tensor).float().cpu().numpy()[0]
+        result = self.classify_logits(logits, crop)
+        result["uncertain"] = bool(result["uncertain"] or not quality["pass"])
+        top_idx = self.classes.index(result["label"])
 
         try:
             cam, _ = self.gradcam.generate(tensor, top_idx)
@@ -411,20 +553,16 @@ class VisionEngine:
         digest = content_digest(f"{rel_to_root(path)}|{stat.st_mtime_ns}|{stat.st_size}|{self._model_mtime}|{top_idx}")
         name = safe_image_name("diag", digest)
         atomic_save_image(overlay, IMAGES_DIR / name, quality=90)
-        return {
-            "ok": True,
-            "label": label,
-            "label_zh": self.labels_zh.get(label, label),
-            "confidence": round(confidence, 4),
-            "conditional_confidence": round(conditional_confidence, 4),
-            "uncertain": uncertain,
-            "top3": top3,
-            "distribution": distribution,
-            "crop": crop_info,
-            "heatmap": image_rel_path(name),
-            "threshold": round(self.threshold, 3),
-            "quality": {"pass": quality["pass"], "reason": quality["reason"]},
-        }
+        result.update(
+            {
+                "ok": True,
+                "heatmap": image_rel_path(name),
+                "quality": {"pass": quality["pass"], "reason": quality["reason"]},
+            }
+        )
+        if include_logits:
+            result["_logits"] = logits
+        return result
 
     def op_similar(self, rel_path: str, k: int = 5) -> dict:
         path = resolve_project_path(rel_path)
@@ -438,6 +576,10 @@ class VisionEngine:
             feat = forward_features(self.model, tensor)
             feat = torch.nn.functional.normalize(feat, dim=1)
         query = feat.float().cpu().numpy()[0]
+        if query.shape[0] != self.case_emb.shape[1]:
+            raise RuntimeError(
+                f"病例库特征维度 {self.case_emb.shape[1]} 与当前模型特征维度 {query.shape[0]} 不匹配，请重新生成病例库"
+            )
         sims = self.case_emb @ query
         order = np.argsort(-sims)
 

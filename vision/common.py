@@ -85,6 +85,11 @@ PUBLISH_ARTIFACTS = (
     "cases.json",
     "case_library.npz",
 )
+# Optional artifacts that newer manifests may publish alongside the legacy six.
+OPTIONAL_PUBLISH_ARTIFACTS = ("ood_reference.npz",)
+SUPPORTED_BACKBONES = ("resnet18", "efficientnet_b0")
+DEFAULT_BACKBONE = "resnet18"
+BACKBONE_FEATURE_DIMS = {"resnet18": 512, "efficientnet_b0": 1280}
 def image_rel_path(name: str) -> str:
     """Path returned to the JS layer; it only uses the basename for /images/."""
     path = (IMAGES_DIR / name).resolve()
@@ -308,6 +313,49 @@ def load_image_rgb(path: Path, max_side: int | None = 1024) -> Image.Image:
 # ---------------------------------------------------------------------------
 # Model / transforms
 # ---------------------------------------------------------------------------
+def resolve_backbone(metrics: dict | None) -> str:
+    """Return the validated training backbone from metrics.config.backbone."""
+    if metrics is None:
+        return DEFAULT_BACKBONE
+    if not isinstance(metrics, dict):
+        raise ValueError("模型元数据格式不正确")
+    config = metrics.get("config")
+    if config is None:
+        return DEFAULT_BACKBONE
+    if not isinstance(config, dict):
+        raise ValueError("metrics.json 的 config 格式不正确")
+    raw = config.get("backbone")
+    if raw is None:
+        return DEFAULT_BACKBONE
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"metrics.json 的 config.backbone 无效: {raw!r}")
+    backbone = raw.strip().lower()
+    if backbone not in BACKBONE_FEATURE_DIMS:
+        raise ValueError(f"不支持的 backbone: {raw!r}")
+    return backbone
+
+
+def is_field_split_metrics(metrics: dict | None) -> bool:
+    """Identify V3 models by the normalized basename of config.data_csv."""
+    if not isinstance(metrics, dict):
+        return False
+    config = metrics.get("config")
+    if not isinstance(config, dict):
+        return False
+    raw = config.get("data_csv")
+    if not isinstance(raw, str) or not raw.strip():
+        return False
+    normalized = raw.strip().replace("\\", "/").rstrip("/")
+    return normalized.rsplit("/", 1)[-1].lower() == "field_split.csv"
+
+
+def backbone_feature_dim(backbone: str) -> int:
+    key = str(backbone).strip().lower()
+    if key not in BACKBONE_FEATURE_DIMS:
+        raise ValueError(f"不支持的 backbone: {backbone}")
+    return BACKBONE_FEATURE_DIMS[key]
+
+
 def build_model(num_classes: int = len(CLASSES), pretrained: bool = False, backbone: str = "resnet18"):
     import torch.nn as nn
     from torchvision import models
@@ -388,10 +436,14 @@ def build_imagenet_backbone(device=None, backbone: str = "resnet18"):
     return model
 
 
-def imagenet_categories() -> list[str]:
+def imagenet_categories(backbone: str = DEFAULT_BACKBONE) -> list[str]:
     from torchvision import models
 
-    return list(models.ResNet18_Weights.IMAGENET1K_V1.meta["categories"])
+    if backbone == "efficientnet_b0":
+        return list(models.EfficientNet_B0_Weights.IMAGENET1K_V1.meta["categories"])
+    if backbone == "resnet18":
+        return list(models.ResNet18_Weights.IMAGENET1K_V1.meta["categories"])
+    raise ValueError(f"不支持的 backbone: {backbone}")
 
 
 def train_transform():
@@ -708,14 +760,25 @@ def assess_quality(image: Image.Image) -> dict:
 # Grad-CAM
 # ---------------------------------------------------------------------------
 class GradCAM:
-    """Minimal Grad-CAM on ResNet18.layer4 (single image)."""
+    """Minimal Grad-CAM on ResNet.layer4 or EfficientNet.features[-1]."""
 
     def __init__(self, model):
         self.model = model
         self._activations = None
         self._gradients = None
-        self._h1 = model.layer4.register_forward_hook(self._forward_hook)
-        self._h2 = model.layer4.register_full_backward_hook(self._backward_hook)
+        self.target_layer, self.target_name = self._resolve_target_layer(model)
+        self._h1 = self.target_layer.register_forward_hook(self._forward_hook)
+        self._h2 = self.target_layer.register_full_backward_hook(self._backward_hook)
+
+    @staticmethod
+    def _resolve_target_layer(model):
+        layer4 = getattr(model, "layer4", None)
+        if layer4 is not None:
+            return layer4, "layer4"
+        features = getattr(model, "features", None)
+        if features is not None and len(features) > 0:
+            return features[-1], "features[-1]"
+        raise ValueError("模型缺少 Grad-CAM 目标层（需要 ResNet.layer4 或 EfficientNet.features[-1]）")
 
     def _forward_hook(self, module, inputs, output):
         self._activations = output
@@ -745,7 +808,7 @@ class GradCAM:
             score = logits[0, class_idx]
             score.backward()
         if self._activations is None or self._gradients is None:
-            raise RuntimeError("Grad-CAM 未能获取 layer4 激活")
+            raise RuntimeError(f"Grad-CAM 未能获取 {self.target_name} 激活")
         act = self._activations[0].detach()
         grad = self._gradients[0].detach()
         weights = grad.mean(dim=(1, 2), keepdim=True)
@@ -864,7 +927,9 @@ def verify_artifact_manifest(
 
     Legacy tomato artifacts have no manifest and remain readable. The multi-crop
     directory requires a manifest, and any manifest must cover all six publish
-    artifacts so deleting a manifest entry cannot bypass validation.
+    artifacts so deleting a manifest entry cannot bypass validation. Newer
+    manifests may additionally publish optional artifacts such as
+    ``ood_reference.npz``; every entry listed in the manifest is verified.
     """
     manifest = artifacts_dir / "manifest.json"
     if not manifest.is_file():
@@ -904,6 +969,45 @@ def verify_artifact_manifest(
         return True
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         return False
+
+
+def verify_manifest_entry(artifacts_dir: Path, name: str) -> bool | None:
+    """Verify one manifest entry; returns None when no manifest lists that name."""
+    manifest = artifacts_dir / "manifest.json"
+    if not manifest.is_file():
+        return None
+    try:
+        payload = json.loads(manifest.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return False
+    if not isinstance(payload, dict) or payload.get("schema") != 1:
+        return False
+    files = payload.get("files")
+    if not isinstance(files, dict):
+        return False
+    if name not in files:
+        return None
+    if not isinstance(name, str) or not name or name in (".", "..") or "/" in name or "\\" in name:
+        return False
+    meta = files[name]
+    if not isinstance(meta, dict):
+        return False
+    base = artifacts_dir.resolve()
+    path = (artifacts_dir / name).resolve()
+    if path.parent != base or not path.is_file():
+        return False
+    stat = path.stat()
+    if not isinstance(meta.get("size"), int) or stat.st_size != meta.get("size"):
+        return False
+    expected = meta.get("sha256")
+    if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", expected):
+        return False
+    key = (str(path), stat.st_mtime_ns, stat.st_size)
+    actual = _ARTIFACT_MANIFEST_CACHE.get(key)
+    if actual is None:
+        actual = _file_sha256(path)
+        _ARTIFACT_MANIFEST_CACHE[key] = actual
+    return actual == expected.lower()
 
 
 def read_csv_rows(
