@@ -2,21 +2,24 @@
 # Environment: Windows 11 x64, Python 3.10.20 (conda env "pytor"),
 #              PyTorch 2.10.0+cu128 / torchvision 0.25.0+cu128, NVIDIA RTX 5060 Laptop GPU.
 # Install:
-#   D:\download\Miniconda3\envs\pytor\python.exe -m pip install -r requirements.txt
+#   python -m pip install -r requirements.txt
 # Bun side has no npm dependencies (Bun built-ins + bun:sqlite only).
 
-# --- Core runtime / training / vision ---
+# --- Core runtime / training / vision (default M2_v31_final: EfficientNet-B0) ---
 # Tested with CUDA 12.8 wheels (2.10.0+cu128 / 0.25.0+cu128).
 # On another CUDA setup, install matching wheels, e.g.:
 #   pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cu128
+# The course package ships only the ImageNet EfficientNet-B0 weight under
+# .cache/torch/hub/checkpoints/; ResNet18 (legacy fallback) downloads on demand.
 torch==2.10.0
 torchvision==0.25.0
 numpy==2.2.6
 Pillow==12.0.0
 
-# --- Data preparation (fetch_data.py) ---
+# --- Data preparation (fetch_field.py / fetch_data.py / fetch_full.py) ---
 pandas==2.3.3
-# fetch_data.py reads Parquet via pyarrow. If installing into the project cache:
+# fetch_data.py / fetch_full.py read Parquet via pyarrow. If installing into the project cache
+# (picked up automatically via .cache/pylib):
 #   pip install --target .cache/pylib pyarrow==25.0.1
 pyarrow==25.0.1
 
@@ -24,10 +27,14 @@ pyarrow==25.0.1
 matplotlib==3.10.8
 
 # --- Knowledge-base semantic search (knowledge/embed.py) ---
-# Optional at runtime: if missing/model unavailable, search.js falls back to BM25 + local concepts.
+# Optional at runtime: if onnxruntime, the BGE model or doc-vectors.json is unavailable,
+# knowledge/search.js falls back to BM25 + local concept/character n-gram retrieval.
 onnxruntime==1.23.2
 
-# --- Optional delivery tools (delivery_tools/report.py, delivery_tools/movie.py) ---
-# Not required to run the web app, training, or evaluation.
+# --- Optional delivery tools ---
+# delivery_tools/report.py is the legacy Word report script and needs python-docx.
+# The new release report is delivered directly as PDF and DOCX.
+# delivery_tools/movie.py is the legacy video script and needs imageio-ffmpeg (not part of this release).
+# Neither is required to run the web app, training, or evaluation.
 python-docx
 imageio-ffmpeg
