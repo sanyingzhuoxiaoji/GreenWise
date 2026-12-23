@@ -598,6 +598,8 @@ def build_case_library(
     thermal: ThermalGuard,
     case_npz: Path,
     case_json: Path,
+    data_csv: Path,
+    backbone: str,
     classes: list[str] | None = None,
 ) -> int:
     class_list = list(CLASSES if classes is None else classes)
@@ -635,8 +637,8 @@ def build_case_library(
             "splits": sorted({it["split"] for it in items}),
             "embedding_dim": int(emb.shape[1]) if emb.ndim == 2 else 0,
             "normalized": True,
-            "source": "data/split.csv",
-            "similarity": "cosine similarity clipped to [0,1] on ResNet18 penultimate features",
+            "source": rel_to_root(data_csv),
+            "similarity": f"cosine similarity clipped to [0,1] on {backbone} penultimate features",
             "items": [{"path": it["rel_path"], "label": it["label"], "split": it["split"]} for it in items],
         },
     )
@@ -862,12 +864,12 @@ def finalize(
     else:
         log("[外部测试] 未找到 data/external.csv，跳过外部测试")
 
-    # Case library from train+val (keeps test/external out of retrieval references)
+    # Only the selected reference items enter the retrieval library.
     case_count: int | None = None
     if args.no_case_library:
         log("[病例库] 已通过 --no-case-library 跳过特征提取")
     else:
-        log(f"[病例库] 从 train+val 提取特征，共 {len(case_items)} 张")
+        log(f"[病例库] 从 {rel_to_root(Path(args.data))} 提取特征，共 {len(case_items)} 张")
         case_count = build_case_library(
             model,
             case_items,
@@ -878,6 +880,8 @@ def finalize(
             thermal,
             artifacts_dir / "case_library.npz",
             artifacts_dir / "cases.json",
+            data_csv=Path(args.data),
+            backbone=args.backbone,
             classes=class_list,
         )
 
