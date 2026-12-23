@@ -47,11 +47,19 @@ export async function complete(model,key,level,messages,tools,signal,emit){
   const options=level==='auto'?{}:{thinking:{type:level==='off'?'disabled':'enabled'}};
   if(model.provider==='zhipu-coding')options.tool_stream=true;
   if(!['auto','off'].includes(level))options.reasoning_effort=level;
-  const response=await fetch(model.url,{
-    method:'POST',redirect:'error',signal,
-    headers:{'Content-Type':'application/json',Authorization:`Bearer ${key}`},
-    body:JSON.stringify({model:model.id,messages,tools:tools.length?tools:undefined,stream:true,...options})
-  });
+  let response;
+  try{
+    response=await fetch(model.url,{
+      method:'POST',redirect:'error',signal,
+      headers:{'Content-Type':'application/json',Authorization:`Bearer ${key}`},
+      body:JSON.stringify({model:model.id,messages,tools:tools.length?tools:undefined,stream:true,...options})
+    });
+  }catch(error){
+    if(signal?.aborted)throw error;
+    throw new ChatError(model.provider==='omp'
+      ? '无法连接本机 OMP 网关，请先启动 omp auth-broker 与 omp auth-gateway。'
+      : '无法连接模型服务，请检查网络后重试。');
+  }
   if(!response.ok){
     await response.body?.cancel();
     const reason={400:'请检查图片、思考档位或上下文长度',401:'请重新填写 API Key',403:'请检查密钥权限和接口类型',429:'额度不足或请求过快，请稍后重试'};

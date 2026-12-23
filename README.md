@@ -11,7 +11,7 @@ GreenWise 是《智能数据分析》期末综合作业中的**技术路线二�
 ## 1. 项目简介
 
 - **入口**：浏览器聊天界面（`index.html` / `app.js`），支持文字、JPG/PNG/WebP 照片、模型与思考档位切换、植物档案侧栏、到期任务、工具卡片、确认卡片、停止生成、调用日志、报告与日历。
-- **技术路线**：本地 PyTorch ResNet18（ImageNet 预训练迁移学习）负责植物叶片初筛与 Grad-CAM 热力图：多作物模型覆盖 38 类（14 种作物），番茄基线覆盖 10 类；同济 DeepSeek-V4.1-Flash 或智谱 GLM-5.4 Coding Plan 负责自然语言规划、工具选择与回答组织；知识库使用中文 BM25 + BGE-small-zh 向量混合检索。
+- **技术路线**：本地 PyTorch ResNet18（ImageNet 预训练迁移学习）负责植物叶片初筛与 Grad-CAM 热力图：多作物模型覆盖 38 类（14 种作物），番茄基线覆盖 10 类；同济 DeepSeek-V4.1-Flash、智谱 GLM-5.4 Coding Plan，或本机 `omp auth-gateway`（默认 `@smol` → DeepSeek）负责自然语言规划、工具选择与回答组织；知识库使用中文 BM25 + BGE-small-zh 向量混合检索。
 - **能力边界**：照片仅做**植物叶片**初筛，结果是候选类别而非确诊；置信度不代表病害严重程度；不提供农药剂量。多作物模型支持在已知作物时按作物前缀做输出掩码（worker 协议可选 `crop` 字段，网页也有可选“作物”下拉框）：不选时返回 38 类完整分布与 top3；选作物时同时返回全局置信度和条件概率，单类作物会明确标注“条件概率恒为 100%，覆盖不足”。
 - **可评估**：内置 25 条智能体测试任务（20 条主任务 + 5 条注入/幻觉核查）、照片任务 `full/cnn/plain` 三组对照，以及正常图/负例拒识评估脚本。
 
@@ -204,6 +204,7 @@ D:\download\Miniconda3\envs\pytor\python.exe -m pip install --target .cache\pyli
 ```text
 .local\tongji.key          # 同济 DeepSeek-V4.1-Flash
 .local\zhipu-coding.key    # 智谱 GLM-5.4 Coding Plan
+.local\omp.key             # 可选：本机 OMP 网关认证令牌（--no-auth 可留空）
 ```
 
 `.local/` 已在 `.gitignore` 中；项目**不使用 `.env`**（`.env` 同样被忽略）。密钥只允许可打印 ASCII、长度 1–512，写入时先写临时文件再原子重命名；不要在报告、截图、日志或压缩包中暴露密钥。
@@ -226,6 +227,24 @@ bun server.js
 | --- | --- | --- | --- |
 | `tongji` | `DeepSeek-V4.1-Flash` | `https://agi.tongji.edu.cn/v1/chat/completions` | `auto` / `off` / `low` / `high` / `max` |
 | `zhipu-coding` | `glm-5.4` | `https://open.bigmodel.cn/api/coding/paas/v4/chat/completions` | `auto` / `low` / `high` / `max` |
+| `omp` | `@smol`（默认，可设 `OMP_MODEL`） | `http://127.0.0.1:4000/v1/chat/completions`（本机 `omp auth-gateway`） | `auto` / `off` / `low` / `high` / `max` |
+
+本机 OMP 网关（可选，与两个直连 token 方案共存）：
+
+```powershell
+# 终端 1：启动本机 omp auth-broker
+omp auth-broker serve --bind=127.0.0.1:9000
+
+# 终端 2：启动本机 omp auth-gateway（仅监听回环地址）
+$env:OMP_AUTH_BROKER_URL="http://127.0.0.1:9000"
+$env:OMP_AUTH_BROKER_TOKEN=(omp auth-broker token)
+omp auth-gateway serve --bind=127.0.0.1:4000 --no-auth
+
+# 终端 3：启动 GreenWise
+bun server.js
+```
+
+GreenWise 的 `omp` provider 默认请求 `http://127.0.0.1:4000/v1/chat/completions`、模型 `@smol`（当前 omp 配置映射到 DeepSeek，不占用 GPT）。可用 `OMP_GATEWAY_URL` 覆盖网关地址、`OMP_MODEL` 覆盖角色（例如 `@tiny` 走 GLM）；**不要使用 `@default` / `@plan` / `@vision`**，这些角色可能解析为 GPT。网关启用认证时在前端填写 `omp auth-gateway token`，或设置 `OMP_GATEWAY_TOKEN` / `.local/omp.key`；`--no-auth` 仅限本机回环使用。
 
 ### 6.4 启动独立评估服务
 
@@ -279,7 +298,14 @@ D:\download\Miniconda3\envs\pytor\python.exe -u vision\train.py `
 - 独立测试集：accuracy 99.42%，macro-F1 99.25%，weighted-F1 99.42%（8,142 张）；最低单类 F1 为 `tomato__early_blight` 0.9485，其余类别均 ≥0.96。
 - PlantDoc 番茄 8 类外部集（69 张）：accuracy 17.39%，macro-F1 21.61%，weighted-F1 19.68%；12/69 正确，28 张被判为 uncertain。域偏移明显，不能代表 38 类田间表现。
 - 校准：temperature=1.32，confidence threshold=0.585，ECE 0.0033 → 0.0015；OOD 参考库 1,520 张，阈值 0.763。
-- 首次运行：OOD 检测需要 ImageNet 预训练 ResNet18 权重，默认下载到 `.cache/torch`（或 `TORCH_HOME` 指定目录）；无网络时 OOD 回退到基础质量检查。worker 已将下载进度和普通日志重定向到 stderr，stdout 只输出单行 JSON，避免污染协议；无缓存冷启动已实测通过。
+- 首次运行：OOD 检测需要 ImageNet 预训练 ResNet18 权重，默认下载到 `.cache/torch`（或 `TORCH_HOME` 指定目录）；无缓存联网首次调用会自动下载。离线且缺少权重时 worker 返回明确的可解析错误（不会污染 JSON 协议或错配下一条请求）。预下载命令：
+
+```powershell
+$env:TORCH_HOME="$PWD\.cache\torch"
+D:\download\Miniconda3\envs\pytor\python.exe -c "from torchvision import models; models.resnet18(weights=models.ResNet18_Weights.IMAGENET1K_V1)"
+```
+
+worker 已将下载进度和普通日志重定向到 stderr，stdout 只输出单行 JSON，避免污染协议；无缓存联网冷启动与离线缺权重错误路径均已实测。
 
 ### 6.6 运行测试
 
@@ -409,7 +435,7 @@ D:\download\Miniconda3\envs\pytor\python.exe -B evaluation\rejection.py
 
 ### 9.1 配置与密钥
 
-- 密钥文件：`.local/tongji.key`、`.local/zhipu-coding.key`；前端「设置密钥」通过 WebSocket `key` 消息写入当前 provider，评估模式下禁用写入。
+- 密钥文件：`.local/tongji.key`、`.local/zhipu-coding.key`、可选 `.local/omp.key`；前端「设置密钥」通过 WebSocket `key` 消息写入当前 provider，评估模式下禁用写入。OMP 网关还可通过 `OMP_GATEWAY_TOKEN` 提供令牌；`--no-auth` 仅限本机回环。
 - `.local/`、`.env`、`.env.*`、`*.key` 均在 `.gitignore` 中；`.local/` 同时存放 `plants.sqlite`、`events.sqlite` 等用户状态。
 - 密钥不会出现在系统提示词、工具返回、日志、报告或打包产物中；`delivery_tools/package.py` 会拒绝 `.local`、`.git`、`.env`、`*.key`、`*.sqlite` 等路径。
 - 模型服务地址与模型 ID 固定写在 `server.js` 的模型列表中，不能通过前端任意指定 URL。

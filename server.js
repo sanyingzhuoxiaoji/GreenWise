@@ -33,16 +33,22 @@ cleanupImages();
 setInterval(cleanupImages,6*3600000);
 // Each mode has its own image directory and database, so neither cleanup can
 // delete the other service's saved photos or heatmaps.
+const ompGatewayUrl=(process.env.OMP_GATEWAY_URL||'http://127.0.0.1:4000/v1/chat/completions').trim().replace(/\/+$/,'');
+const ompModelId=(process.env.OMP_MODEL||'@smol').trim();
 const models=[
   {provider:'tongji',id:'DeepSeek-V4.1-Flash',url:'https://agi.tongji.edu.cn/v1/chat/completions',thinking:['auto','off','low','high','max']},
-  {provider:'zhipu-coding',id:'glm-5.4',url:'https://open.bigmodel.cn/api/coding/paas/v4/chat/completions',thinking:['auto','low','high','max']}
+  {provider:'zhipu-coding',id:'glm-5.4',url:'https://open.bigmodel.cn/api/coding/paas/v4/chat/completions',thinking:['auto','low','high','max']},
+  // Local omp auth-gateway. Default @smol maps to DeepSeek; never default to
+  // omp's @default/@plan/@vision roles because they may resolve to GPT.
+  {provider:'omp',id:ompModelId,url:ompGatewayUrl,thinking:['auto','off','low','high','max'],local:true}
 ];
+const configured=model=>model.provider==='omp'||!!readKey(model.provider);
 const send=(ws,type,fields={})=>{if(ws.readyState===1)ws.send(JSON.stringify({type,...fields}))};
 function library(ws){send(ws,'library',{plants:store.list(),due:store.due(),vision:visionReady(),visionInfo:visionMeta()})}
 function settings(ws){
-  send(ws,'ready',{models:models.map(({provider,id,thinking},i)=>({
-    provider,id,thinking,vision:true,current:i===ws.data.index,
-    thinkingLevel:ws.data.levels[i],configured:!!readKey(provider)
+  send(ws,'ready',{models:models.map((model,i)=>({
+    provider:model.provider,id:model.id,thinking:model.thinking,vision:true,current:i===ws.data.index,
+    thinkingLevel:ws.data.levels[i],configured:configured(model)
   }))});
 }
 function confirm(ws,signal,label,args){
@@ -114,7 +120,9 @@ function receive(ws,raw){
   const plantId=m.plantId??null;
   if(plantId!==null&&(!Number.isSafeInteger(plantId)||!store.list().some(x=>x.id===plantId)))
     return send(ws,'error',{text:'档案不存在，请重新选择。'});
-  const key=readKey(model.provider);
+  const key=model.provider==='omp'
+    ? (readKey(model.provider)||process.env.OMP_GATEWAY_TOKEN||'local')
+    : readKey(model.provider);
   if(!key)return send(ws,'error',{text:'请先设置当前模型的 API Key。'});
   void respond(ws,m,key,plantId);
 }

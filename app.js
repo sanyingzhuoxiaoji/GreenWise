@@ -749,8 +749,9 @@ function settings(models) {
   keysBtn.classList.toggle('configured', !!current.configured);
   modelSel.replaceChildren();
   levelSel.replaceChildren();
+  const providerNames = { tongji: '同济', 'zhipu-coding': '智谱 Coding Plan', omp: 'OMP 本地网关' };
   list.forEach((m, i) => {
-    modelSel.add(new Option(`${m.provider === 'tongji' ? '同济' : '智谱 Coding Plan'} / ${m.id}`, i, false, !!m.current));
+    modelSel.add(new Option(`${providerNames[m.provider] || m.provider} / ${m.id}`, i, false, !!m.current));
     if (m.current) {
       for (const key of Array.isArray(m.thinking) ? m.thinking : []) {
         levelSel.add(new Option(`${LEVELS[key] || key} · ${key}`, key, false, key === m.thinkingLevel));
@@ -825,12 +826,14 @@ function connect() {
 }
 
 /* ---------- key dialog ---------- */
-keysBtn.onclick = () => {
-  if (!current) return;
-  $('#keyTitle').textContent = `${current.id} · API Key`;
-  $('#keyInfo').textContent = current.provider === 'tongji'
-    ? '使用同济 AGI 平台密钥，发送至 agi.tongji.edu.cn。'
-    : '使用智谱 Coding Plan 专用密钥。官方限定支持的客户端，自建网页可能被拒绝。不会回退到标准计费接口。';
+ keysBtn.onclick = () => {
+   if (!current) return;
+   $('#keyTitle').textContent = current.provider === 'omp' ? `${current.id} · OMP 网关令牌（可选）` : `${current.id} · API Key`;
+   $('#keyInfo').textContent = current.provider === 'tongji'
+     ? '使用同济 AGI 平台密钥，发送至 agi.tongji.edu.cn。'
+     : current.provider === 'omp'
+       ? '通过本机 omp auth-gateway 调用；默认 @smol 走 DeepSeek，不占用 GPT。网关启用认证时填写 omp auth-gateway token；使用 --no-auth 时留空即可。'
+       : '使用智谱 Coding Plan 专用密钥。官方限定支持的客户端，自建网页可能被拒绝。不会回退到标准计费接口。';
   $('#forget').hidden = !current.configured;
   keyError.textContent = '';
   keybox.showModal();
