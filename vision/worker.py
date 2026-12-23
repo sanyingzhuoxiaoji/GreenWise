@@ -30,10 +30,23 @@ REQUIRED_ARTIFACTS = (
 )
 
 
+def _requires_manifest(path: Path) -> bool:
+    if path.name == "vision_multi":
+        return True
+    try:
+        payload = json.loads((path / "label_map.json").read_text(encoding="utf-8-sig"))
+        return any(
+            isinstance(item, dict) and isinstance(item.get("code"), str) and "__" in item["code"]
+            for item in payload.get("classes", [])
+        )
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def _artifacts_complete(path: Path) -> bool:
     if not all((path / name).is_file() for name in REQUIRED_ARTIFACTS):
         return False
-    return verify_artifact_manifest(path, required=(path.name == "vision_multi"))
+    return verify_artifact_manifest(path, required=_requires_manifest(path))
 
 warnings.filterwarnings("ignore")
 
@@ -67,7 +80,11 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
 
+_PROTOCOL_OUT = None
+
+
 def _configure_stdio() -> None:
+    global _PROTOCOL_OUT
     for stream, kwargs in (
         (sys.stdin, {"encoding": "utf-8", "errors": "replace"}),
         (sys.stdout, {"encoding": "utf-8", "errors": "replace", "newline": "\n"}),
@@ -77,6 +94,23 @@ def _configure_stdio() -> None:
             stream.reconfigure(**kwargs)
         except Exception:
             pass
+    # Keep fd 1 (JSON protocol) private to this worker. Redirect Python-level
+    # stdout and fd 1 to stderr so torchvision weight-download messages, tqdm,
+    # or library prints can never corrupt the line-delimited JSON stream.
+    try:
+        protocol_fd = os.dup(sys.stdout.fileno())
+        os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+        _PROTOCOL_OUT = os.fdopen(
+            protocol_fd,
+            "w",
+            encoding="utf-8",
+            errors="replace",
+            newline="\n",
+            buffering=1,
+        )
+        sys.stdout = sys.stderr
+    except Exception:
+        _PROTOCOL_OUT = sys.stdout
 
 
 def _resolve_artifacts_dir() -> Path:
@@ -469,7 +503,7 @@ def main() -> int:
         pass
     engine = VisionEngine()
     log(f"vision worker 已启动 (pid={os.getpid()}, device={engine.device})")
-    out = sys.stdout
+    out = _PROTOCOL_OUT or sys.stdout
     for line in sys.stdin:
         if not line.strip():
             continue
