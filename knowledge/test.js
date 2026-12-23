@@ -128,9 +128,25 @@ if (fieldScope.length) {
   check('field-scope 各类均有检索预期', fieldScope.every(code => Object.hasOwn(fieldExpect, code)));
   for (const code of fieldScope) {
     const r = await search('', code);
-    check(`field-scope label=${code} 返回 3~5 条`, r.length >= 3 && r.length <= 5);
+    check(`field-scope label=${code} 返回 1~5 条`, r.length >= 1 && r.length <= 5);
     check(`field-scope label=${code} 命中相关条目`, hasMatch(r, fieldExpect[code], 1), titles(r));
   }
+  // 明确候选时只返回该作物/病种（或健康）条目，不混入其他作物锈病或病害治疗。
+  for (const [code, re] of [
+    ['apple__rust', /苹果锈病/],
+    ['bean__rust', /菜豆锈病/],
+    ['corn__rust', /玉米锈病/],
+    ['apple__healthy', /苹果.*健康/]
+  ]) {
+    const r = await search('', code);
+    check(`明确候选 ${code} 不混入其他类别`, r.length > 0 && r.every(x => re.test(x.title)), titles(r));
+  }
+  const zhCandidate = await search('', '苹果锈病');
+  check('中文候选 苹果锈病 精确返回', zhCandidate.length > 0 && zhCandidate.every(x => /苹果锈病/.test(x.title)), titles(zhCandidate));
+  const queryCandidate = await search('苹果锈病');
+  check('查询本身为类别 苹果锈病 精确返回', queryCandidate.length > 0 && queryCandidate.every(x => /苹果锈病/.test(x.title)), titles(queryCandidate));
+  const regular = await search('苹果锈病怎么防治');
+  check('常规无候选检索仍返回 3~5 条', regular.length >= 3 && regular.length <= 5, `实际 ${regular.length}`);
 }
 
 // 4c. 新增病种与健康类别的自然语言检索

@@ -424,15 +424,17 @@ function resolveLabel(label) {
 /**
  * 混合检索入口。
  * @param {string} query 用户问题（中文自然语言）
- * @param {string} label 可选：病害/健康类别英文 label、field-scope 编码或中文名，用于轻度加权
- * @returns {Promise<Array<{title:string,text:string,url:string,score:number}>>} 3~5 条
+ * @param {string} label 可选：病害/健康类别英文 label、field-scope 编码或中文名；明确候选时只返回该类别条目
+ * @returns {Promise<Array<{title:string,text:string,url:string,score:number}>>} 常规 3~5 条；明确候选时 1~5 条
  */
 export async function search(query, label = '') {
   const rawQuery = String(query ?? '').trim();
-  const labelCode = resolveLabel(label);
   const queryIsLabel =
-    rawQuery && (Object.hasOwn(LABEL_NAMES, rawQuery) || Object.values(LABEL_NAMES).includes(rawQuery));
-  const q = queryIsLabel ? LABEL_NAMES[resolveLabel(rawQuery) || labelCode] : rawQuery || (labelCode ? LABEL_NAMES[labelCode] : '');
+    rawQuery && (Object.hasOwn(LABEL_NAMES, rawQuery) || Object.values(LABEL_NAMES).includes(rawQuery) ||
+      (rawQuery.includes('__') && Boolean(resolveLabel(rawQuery))));
+  const resolvedQueryLabel = queryIsLabel ? resolveLabel(rawQuery) : null;
+  const labelCode = resolveLabel(label) || resolvedQueryLabel;
+  const q = queryIsLabel ? LABEL_NAMES[resolvedQueryLabel || labelCode] : rawQuery || (labelCode ? LABEL_NAMES[labelCode] : '');
   if (!q) return [];
 
   const lexical = bm25Scores(q, bm25);
@@ -482,8 +484,13 @@ export async function search(query, label = '') {
 
   scored.sort((a, b) => b.score - a.score);
 
-  // 保证 3~5 条：知识库足够时返回 5 条；按相关性截断但不少于 3 条。
-  const top = scored.slice(0, 5);
+  // 明确候选（第二参数或查询本身即类别）时只返回该类别条目，
+  // 避免把其他作物/病种或健康条目混入；不足 5 条不硬凑。
+  // 常规无候选检索保持原行为：按相关性取前 5 条。
+  const scoped = labelCode
+    ? scored.filter(({ doc }) => (doc.labels || []).includes(labelCode))
+    : scored;
+  const top = (scoped.length ? scoped : scored).slice(0, 5);
   return top.map(({ doc, score }) => ({
     title: doc.title,
     text: doc.text,
