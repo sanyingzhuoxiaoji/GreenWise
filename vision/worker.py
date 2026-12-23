@@ -249,6 +249,9 @@ class VisionEngine:
         except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
             log(f"读取 metrics.json 失败: {exc}")
             raise RuntimeError("模型元数据 metrics.json 损坏或主干无效，请重新生成产物") from exc
+        # quality can observe a new publication before diagnose. Invalidate
+        # consumers here, even if the checkpoint itself retained its mtime.
+        self._model_mtime = self._cases_mtime = self._ood_mtime = None
         self.metrics = payload
         self._metrics_mtime = mtime
         self.backbone = backbone
@@ -301,7 +304,6 @@ class VisionEngine:
             and self._model_mtime == mtime
             and self._label_mtime == label_mtime
             and self._calibration_mtime == calibration_mtime
-            and self._metrics_mtime == (self.artifacts_dir / "metrics.json").stat().st_mtime_ns
         ):
             return
         try:
@@ -390,6 +392,8 @@ class VisionEngine:
         """Load the ImageNet leaf reference bank when available."""
         self._ensure_metadata()
         if not self.ood_npz.is_file():
+            if self.metrics.get("calibration", {}).get("ood_reference_count"):
+                raise RuntimeError("已发布模型缺少范围外参考库 ood_reference.npz，请恢复该文件")
             return False
         mtime = self.ood_npz.stat().st_mtime_ns
         if self.ood_ref is not None and self._ood_mtime == mtime and self._ood_backbone == self.backbone:
