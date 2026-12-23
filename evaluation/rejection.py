@@ -31,6 +31,8 @@ DATA_DIR = ROOT / "data"
 SPLIT_CSV = DATA_DIR / "split.csv"
 FULL_SPLIT_CSV = DATA_DIR / "full_split.csv"
 FULL_CLASSES_JSON = DATA_DIR / "full_classes.json"
+FIELD_SPLIT_CSV = DATA_DIR / "field_split.csv"
+FIELD_CLASSES_JSON = DATA_DIR / "field_classes.json"
 NEGATIVE_CSV = DATA_DIR / "negative" / "sources.csv"
 WORKER_SCRIPT = "vision/worker.py"
 DEFAULT_OUTPUT = ROOT / "eval-output" / "rejection.json"
@@ -68,30 +70,134 @@ def _active_model_dir() -> Path:
     return ROOT / "artifacts" / "vision"
 
 
-def _model_split_defaults(model_dir: Path) -> tuple[Path, Path | None]:
-    label_map = model_dir / "label_map.json"
-    codes: list[str] = []
+def _read_label_map_codes(model_dir: Path) -> list[str]:
+    path = model_dir / "label_map.json"
+    if not path.is_file():
+        raise FileNotFoundError(f"模型目录缺少 label_map.json：{path}")
     try:
-        payload = json.loads(label_map.read_text(encoding="utf-8-sig"))
-        codes = [str(item["code"]) for item in payload.get("classes", []) if isinstance(item, dict) and item.get("code")]
-    except (OSError, ValueError, TypeError):
-        pass
-    if any("__" in code for code in codes):
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"无法读取 label_map.json：{path}（{exc}）") from exc
+    classes = payload.get("classes") if isinstance(payload, dict) else None
+    if not isinstance(classes, list):
+        raise ValueError(f"label_map.json 缺少 classes 列表：{path}")
+    codes = [str(item["code"]) for item in classes if isinstance(item, dict) and item.get("code")]
+    if not codes:
+        raise ValueError(f"label_map.json 没有有效类别代码：{path}")
+    return codes
+
+
+def _metrics_data_csv(model_dir: Path) -> str | None:
+    path = model_dir / "metrics.json"
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    config = payload.get("config") if isinstance(payload, dict) else None
+    raw = config.get("data_csv") if isinstance(config, dict) else None
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    return raw.strip().replace("\\", "/")
+
+
+def _metrics_data_basename(model_dir: Path) -> str | None:
+    normalized = _metrics_data_csv(model_dir)
+    if normalized is None:
+        return None
+    return Path(normalized).name.lower()
+
+
+def _validate_selected_manifest(
+    rows: list[dict[str, str]],
+    classes_codes: list[str],
+    label_map_codes: list[str],
+    label: str,
+) -> None:
+    """核对实际选定的清单（含显式覆盖）与模型标签表，复用已解析的 CSV 行。"""
+    if not classes_codes:
+        raise ValueError(f"{label} 类别表为空")
+    labels = {row["label"] for row in rows if row.get("label")}
+    if not labels:
+        raise ValueError(f"{label} 数据清单没有有效标签")
+    unknown = sorted(labels - set(classes_codes))
+    missing = sorted(set(classes_codes) - labels)
+    if unknown:
+        raise ValueError(f"{label} 数据清单标签不在类别表中：{', '.join(unknown)}")
+    if missing:
+        raise ValueError(f"{label} 类别表中的标签未出现在数据清单中：{', '.join(missing)}")
+    if set(label_map_codes) != set(classes_codes):
+        raise ValueError(f"{label} 模型 label_map.json 与类别表不一致")
+
+
+def _v31_manifest_paths() -> tuple[Path, Path]:
+    base = DATA_DIR / "field_v31"
+    return base / "field_split.csv", base / "field_classes.json"
+
+
+def _model_manifest_binding(
+    model_dir: Path,
+) -> tuple[Path, Path | None, list[str], str]:
+    if not model_dir.is_dir():
+        raise FileNotFoundError(f"模型目录不存在：{model_dir}")
+    label_map_codes = _read_label_map_codes(model_dir)
+    basename = _metrics_data_basename(model_dir)
+    has_multi_codes = any("__" in code for code in label_map_codes)
+
+    if basename == "field_split.csv":
+        raw = _metrics_data_csv(model_dir)
+        normalized = raw.replace("\\", "/") if raw else ""
+        parent = Path(normalized).parent.name.lower() if normalized else ""
+        if parent == "field_v31":
+            split_csv, classes_json = _v31_manifest_paths()
+            label = "V3.1"
+        else:
+            # 既有 V3（M1/M2）仍绑定原冻结的 field 清单。
+            split_csv, classes_json = FIELD_SPLIT_CSV, FIELD_CLASSES_JSON
+            label = "V3"
+        for path in (split_csv, classes_json):
+            if not path.is_file():
+                raise FileNotFoundError(f"{label} 缺少数据清单或类别表：{path}")
+        return split_csv, classes_json, label_map_codes, label
+
+    if basename == "full_split.csv":
         missing = [str(path) for path in (FULL_SPLIT_CSV, FULL_CLASSES_JSON) if not path.is_file()]
         if missing:
             raise FileNotFoundError(
                 "多作物模型缺少完整数据清单，拒绝静默回退到番茄基线清单："
                 + "、".join(missing)
             )
-        return FULL_SPLIT_CSV, FULL_CLASSES_JSON
-    return SPLIT_CSV, None
+        return FULL_SPLIT_CSV, FULL_CLASSES_JSON, label_map_codes, "V2"
+
+    if has_multi_codes:
+        raise ValueError(
+            "无法从 metrics.json.config.data_csv 识别多作物模型数据清单，"
+            "拒绝按标签名猜测绑定：" + str(model_dir)
+        )
+    return SPLIT_CSV, None, label_map_codes, "V1"
+
+
+def _model_split_defaults(model_dir: Path) -> tuple[Path, Path | None]:
+    split_csv, classes_json, _codes, _label = _model_manifest_binding(model_dir)
+    return split_csv, classes_json
 
 
 def _load_class_codes(path: Path | None) -> list[str]:
-    if path is None or not path.is_file():
+    if path is None:
         return []
+    if not path.is_file():
+        raise FileNotFoundError(f"找不到类别表：{path}")
     payload = json.loads(path.read_text(encoding="utf-8-sig"))
-    return [str(item["code"]) for item in payload.get("classes", []) if isinstance(item, dict) and item.get("code")]
+    classes = payload.get("classes") if isinstance(payload, dict) else None
+    if not isinstance(classes, list):
+        raise ValueError(f"类别表缺少 classes 列表：{path}")
+    codes = [str(item["code"]) for item in classes if isinstance(item, dict) and item.get("code")]
+    if not codes:
+        raise ValueError(f"类别表没有有效类别代码：{path}")
+    if len(set(codes)) != len(codes):
+        raise ValueError(f"类别表包含重复代码：{path}")
+    return codes
 
 
 class WorkerError(RuntimeError):
@@ -146,18 +252,28 @@ def resolve_rel(raw_path: str, base_dirs: list[Path]) -> str:
         raise ValueError(f"路径不在项目目录内：{raw_path!r}") from exc
 
 
+def _worker_env(model_dir: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    # 报告与 worker 必须指向同一个模型目录。
+    env["GREENWISE_VISION_DIR"] = str(model_dir)
+    # 拒识评估的临时图片与正式服务目录强制隔离，不继承服务配置。
+    env["GREENWISE_IMAGE_DIR"] = str(ROOT / ".cache" / "rejection-images")
+    return env
+
+
 class Worker:
     """常驻视觉 worker：stdin 每行请求，stdout 每行 JSON 响应。"""
 
-    def __init__(self) -> None:
+    def __init__(self, model_dir: Path | None = None) -> None:
         script = ROOT / WORKER_SCRIPT
         if not script.is_file():
             raise FileNotFoundError(f"找不到视觉 worker：{script}")
-        env = os.environ.copy()
-        env["PYTHONUTF8"] = "1"
-        env["PYTHONIOENCODING"] = "utf-8"
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        env.setdefault("GREENWISE_IMAGE_DIR", ".cache/rejection-images")
+        if model_dir is None:
+            model_dir = _active_model_dir()
+        env = _worker_env(model_dir)
         try:
             self.proc = subprocess.Popen(
                 [sys.executable, "-B", "-u", WORKER_SCRIPT],
@@ -197,10 +313,10 @@ class Worker:
             raise WorkerError("视觉 worker 返回格式不正确")
         return data
 
-    def close(self) -> None:
+    def close(self) -> int | None:
         proc = getattr(self, "proc", None)
         if proc is None:
-            return
+            return None
         try:
             if proc.stdin is not None:
                 proc.stdin.close()
@@ -223,6 +339,7 @@ class Worker:
                 proc.stdout.close()
         except (OSError, ValueError):
             pass
+        return proc.poll()
 
 
 def normalize_prediction_label(label: str) -> str:
@@ -405,6 +522,11 @@ def summarize(entries: list[dict], classes: list[str]) -> tuple[dict, dict]:
     return summary, groups
 
 
+def _exit_code(summary: dict) -> int:
+    """存在逐图错误或未完成时不算通过。"""
+    return 0 if summary.get("complete") and summary.get("errors", 0) == 0 else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="GreenWise 拒识评估（真实测试抽样 + 全部负例）")
     parser.add_argument("--seed", type=int, default=42, help="抽样随机种子，默认 42")
@@ -419,7 +541,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         model_dir = _active_model_dir()
-        default_split, default_classes = _model_split_defaults(model_dir)
+        default_split, default_classes, model_codes, manifest_label = _model_manifest_binding(model_dir)
     except (OSError, ValueError) as exc:
         print(f"选择评估数据清单失败：{exc}", file=sys.stderr)
         return 1
@@ -433,9 +555,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         split_rows = read_csv(split_csv, ["path", "label", "split"])
         negative_rows = read_csv(NEGATIVE_CSV, ["path", "category", "url"])
-        declared_classes = _load_class_codes(classes_json)
+        declared_classes = _load_class_codes(classes_json) or list(CLASSES)
+        _validate_selected_manifest(split_rows, declared_classes, model_codes, manifest_label)
     except (OSError, ValueError) as exc:
-        print(f"读取数据清单失败：{exc}", file=sys.stderr)
+        print(f"读取或校验评估数据清单失败：{exc}", file=sys.stderr)
         return 1
 
     split_name = args.split.strip().lower()
@@ -444,6 +567,12 @@ def main(argv: list[str] | None = None) -> int:
         for row in split_rows
         if row.get("split", "").lower() == split_name and row.get("path") and row.get("label")
     ]
+    if not test_rows:
+        print(
+            f"数据清单 {split_csv} 中没有 split={split_name} 的正常样本，评估不算通过",
+            file=sys.stderr,
+        )
+        return 1
 
     by_class: dict[str, list[dict]] = defaultdict(list)
     for row in test_rows:
@@ -463,6 +592,12 @@ def main(argv: list[str] | None = None) -> int:
         rng.shuffle(rows)
         for row in rows[: args.per_class]:
             normal_items.append({"kind": "normal", "label": label, "path_raw": row["path"]})
+    if not normal_items:
+        print(
+            f"split={split_name} 未抽到任何正常样本，评估不算通过",
+            file=sys.stderr,
+        )
+        return 1
 
     negative_items: list[dict] = []
     negative_category_counts: dict[str, int] = defaultdict(int)
@@ -487,8 +622,9 @@ def main(argv: list[str] | None = None) -> int:
 
     entries: list[dict] = []
     worker: Worker | None = None
+    close_code: int | None = None
     try:
-        worker = Worker()
+        worker = Worker(model_dir)
         for index, item in enumerate(items, 1):
             entry = evaluate_one(worker, item)
             entries.append(entry)
@@ -501,7 +637,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     finally:
         if worker is not None:
-            worker.close()
+            close_code = worker.close()
+    if close_code not in (0, None):
+        print(f"视觉 worker 异常退出（退出码 {close_code}），评估不算通过", file=sys.stderr)
+        return 1
 
     summary, groups = summarize(entries, classes)
     output_path = Path(args.output)
@@ -545,7 +684,10 @@ def main(argv: list[str] | None = None) -> int:
     output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     print(f"已写入 {output_path}")
-    return 0
+    code = _exit_code(summary)
+    if code:
+        print(f"评估存在 {summary.get('errors', 0)} 个错误，不算通过", file=sys.stderr)
+    return code
 
 
 if __name__ == "__main__":
