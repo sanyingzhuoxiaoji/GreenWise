@@ -1,0 +1,8 @@
+[
+  "apple__healthy", "apple__rust", "apple__scab",
+  "bean__healthy", "bean__halo_blight", "bean__rust",
+  "corn__healthy", "corn__northern_leaf_blight", "corn__rust",
+  "cucumber__healthy", "cucumber__angular_leaf_spot", "cucumber__powdery_mildew",
+  "grape__healthy", "grape__black_rot", "grape__downy_mildew",
+  "tomato__healthy", "tomato__early_blight", "tomato__leaf_mold"
+]

@@ -86,6 +86,10 @@ import torch  # noqa: E402
 
 _PROTOCOL_OUT = None
 
+FIELD_SCOPE_FILENAME = "field-scope.json"
+FIELD_SCOPE_BACKBONE = "efficientnet_b0"
+OUT_OF_SCOPE_REASON = "该叶片可能不属于当前支持的 18 类作物病害范围，暂无法给出可靠诊断"
+
 
 def _configure_stdio() -> None:
     global _PROTOCOL_OUT
@@ -115,6 +119,51 @@ def _configure_stdio() -> None:
         sys.stdout = sys.stderr
     except Exception:
         _PROTOCOL_OUT = sys.stdout
+
+
+def _scope_enabled() -> bool:
+    return os.environ.get("GREENWISE_FIELD_SCOPE", "").strip() == "1"
+
+
+def _load_field_scope() -> list[str]:
+    """Read the 18 supported field classes (six crops x two diseases + healthy)."""
+    path = ROOT / FIELD_SCOPE_FILENAME
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, TypeError) as exc:
+        raise RuntimeError(f"无法读取 {FIELD_SCOPE_FILENAME}，无法启用范围门控") from exc
+    if not isinstance(payload, list):
+        raise RuntimeError(f"{FIELD_SCOPE_FILENAME} 必须是类别代码数组")
+    codes: list[str] = []
+    for item in payload:
+        if not isinstance(item, str) or not item.strip() or "__" not in item:
+            raise RuntimeError(f"{FIELD_SCOPE_FILENAME} 包含无效类别代码")
+        codes.append(item.strip())
+    if len(codes) != 18 or len(set(codes)) != 18:
+        raise RuntimeError(f"{FIELD_SCOPE_FILENAME} 必须包含 18 个不重复类别")
+    crops: dict[str, int] = {}
+    for code in codes:
+        crop = code.split("__", 1)[0]
+        crops[crop] = crops.get(crop, 0) + 1
+    if len(crops) != 6 or any(count != 3 for count in crops.values()):
+        raise RuntimeError(f"{FIELD_SCOPE_FILENAME} 必须覆盖 6 种作物且每种 3 类")
+    return codes
+
+
+def _validate_scope_classes(classes: list[str], scope_codes: list[str] | None) -> list[int]:
+    """Return model indices for scope classes; fail if the class table does not match."""
+    if not scope_codes:
+        return list(range(len(classes)))
+    positions: dict[str, list[int]] = {}
+    for idx, code in enumerate(classes):
+        positions.setdefault(code, []).append(idx)
+    indices: list[int] = []
+    for code in scope_codes:
+        hits = positions.get(code, [])
+        if len(hits) != 1:
+            raise RuntimeError(f"模型类别表与 {FIELD_SCOPE_FILENAME} 不一致，缺少或重复类别：{code}")
+        indices.append(hits[0])
+    return sorted(indices)
 
 
 def _resolve_artifacts_dir() -> Path:
@@ -150,17 +199,48 @@ def _diagnose_probabilities(
     temperature: float,
     crop: str | None,
     is_field_model: bool,
+    scope_codes: list[str] | None = None,
 ) -> dict:
-    """Compute global/conditional probabilities and V3 crop-conflict metadata."""
+    """Compute global/conditional probabilities and V3 crop-conflict metadata.
+
+    When ``scope_codes`` is set, diagnose is gated to those classes: both the
+    26-class global top1 and (when a crop is selected) that crop's top1 before
+    candidate narrowing must be in scope. Out-of-scope predictions stop here
+    without exposing the unsupported label. Normal distributions/top3 are
+    restricted to scope.
+    """
     logits = np.asarray(logits, dtype=np.float64)
     global_probs = softmax_np(logits[None, :], temperature)[0]
     global_top_idx = int(np.argmax(global_probs))
-    valid_idx = list(range(len(classes)))
+    scope_set = set(scope_codes) if scope_codes else None
+    scope_indices = _validate_scope_classes(classes, scope_codes)
+    scope_index_set = set(scope_indices)
+    if scope_set is not None:
+        if global_top_idx not in scope_index_set:
+            return {
+                "out_of_scope": True,
+                "global_probs": global_probs,
+                "global_top_idx": global_top_idx,
+            }
+        if crop:
+            _, original_keep = _resolve_crop_indices(classes, crop)
+            gate_idx = max(original_keep, key=lambda i: float(global_probs[i]))
+            if gate_idx not in scope_index_set:
+                return {
+                    "out_of_scope": True,
+                    "global_probs": global_probs,
+                    "global_top_idx": global_top_idx,
+                }
+    valid_idx = list(scope_indices)
     conditional_probs = global_probs
     crop_info = None
     conflict = False
     if crop:
         prefix, keep = _resolve_crop_indices(classes, crop)
+        if scope_set is not None:
+            keep = [i for i in keep if i in scope_index_set]
+            if not keep:
+                raise ValueError(f"未知作物: {crop}")
         valid_idx = keep
         conditional_probs = softmax_np(logits[keep][None, :], temperature)[0]
         warning = (
@@ -185,10 +265,14 @@ def _diagnose_probabilities(
                     f"与所选作物 {prefix} 不一致，结果已保留全局置信度并按所选作物计算条件分布"
                 )
                 crop_info["warning"] = msg if warning is None else warning + "；" + msg
-    cond_map = {idx: float(conditional_probs[pos]) for pos, idx in enumerate(valid_idx)}
+    if crop:
+        cond_map = {idx: float(conditional_probs[pos]) for pos, idx in enumerate(valid_idx)}
+    else:
+        cond_map = {idx: float(global_probs[idx]) for idx in valid_idx}
     order = sorted(valid_idx, key=lambda i: -float(global_probs[i]))
     top_idx = int(order[0])
     return {
+        "out_of_scope": False,
         "global_probs": global_probs,
         "conditional_probs": conditional_probs,
         "valid_idx": valid_idx,
@@ -232,6 +316,8 @@ class VisionEngine:
         self._metrics_mtime: int | None = None
         self.backbone = "resnet18"
         self.is_field_model = False
+        self.scope_enabled = _scope_enabled()
+        self.scope_codes: list[str] | None = _load_field_scope() if self.scope_enabled else None
 
     def _ensure_metadata(self) -> None:
         """Read metrics.json without touching the classifier checkpoint."""
@@ -249,13 +335,21 @@ class VisionEngine:
         except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
             log(f"读取 metrics.json 失败: {exc}")
             raise RuntimeError("模型元数据 metrics.json 损坏或主干无效，请重新生成产物") from exc
+        is_field_model = is_field_split_metrics(payload)
+        if getattr(self, "scope_enabled", False):
+            if backbone != FIELD_SCOPE_BACKBONE:
+                raise RuntimeError(
+                    f"范围门控模式仅支持 {FIELD_SCOPE_BACKBONE} 主干，当前模型为 {backbone}，请切换正确的模型产物"
+                )
+            if not is_field_model:
+                raise RuntimeError("范围门控模式仅支持田间实验模型产物，请切换正确的模型产物")
         # quality can observe a new publication before diagnose. Invalidate
         # consumers here, even if the checkpoint itself retained its mtime.
         self._model_mtime = self._cases_mtime = self._ood_mtime = None
         self.metrics = payload
         self._metrics_mtime = mtime
         self.backbone = backbone
-        self.is_field_model = is_field_split_metrics(payload)
+        self.is_field_model = is_field_model
 
     def _ensure_ood_model(self) -> None:
         """Load the ImageNet backbone matching metrics.config.backbone."""
@@ -307,6 +401,18 @@ class VisionEngine:
         ):
             return
         try:
+            label_map = json.loads(self.label_map_path.read_text(encoding="utf-8-sig"))
+            label_codes = [
+                str(entry["code"])
+                for entry in label_map.get("classes", [])
+                if isinstance(entry, dict) and isinstance(entry.get("code"), str)
+            ]
+        except Exception as exc:
+            log(f"读取 label_map.json 失败: {exc}")
+            raise RuntimeError("视觉模型标签映射与权重不一致，请重新生成产物") from exc
+        if getattr(self, "scope_enabled", False):
+            _validate_scope_classes(label_codes, self.scope_codes)
+        try:
             model, ckpt = load_checkpoint(self.best_pt, self.device)
         except Exception as exc:
             log(f"加载权重失败 {self.best_pt.name}: {exc}")
@@ -319,21 +425,14 @@ class VisionEngine:
         if self.gradcam is not None:
             self.gradcam.close()
         self.classes = list(ckpt.get("classes", CLASSES))
+        if getattr(self, "scope_enabled", False):
+            _validate_scope_classes(self.classes, self.scope_codes)
         metrics_classes = self.metrics.get("classes") if isinstance(self.metrics, dict) else None
         if isinstance(metrics_classes, list) and metrics_classes and [str(x) for x in metrics_classes] != self.classes:
             raise RuntimeError("metrics.json 类别顺序与权重不一致，请重新生成产物")
-        try:
-            label_map = json.loads(self.label_map_path.read_text(encoding="utf-8-sig"))
-            label_codes = [
-                str(entry["code"])
-                for entry in label_map.get("classes", [])
-                if isinstance(entry, dict) and isinstance(entry.get("code"), str)
-            ]
-            if label_codes != self.classes:
-                raise ValueError("label_map.json 类别顺序与权重不一致")
-        except Exception as exc:
-            log(f"读取 label_map.json 失败: {exc}")
-            raise RuntimeError("视觉模型标签映射与权重不一致，请重新生成产物") from exc
+        if label_codes != self.classes:
+            log("读取 label_map.json 失败: label_map.json 类别顺序与权重不一致")
+            raise RuntimeError("视觉模型标签映射与权重不一致，请重新生成产物")
         labels_zh = dict(LABELS_ZH)
         for entry in label_map.get("classes", []):
             if isinstance(entry, dict) and isinstance(entry.get("code"), str):
@@ -490,8 +589,22 @@ class VisionEngine:
         if logits.ndim != 1:
             raise ValueError("logits 必须是一维数组")
         plan = _diagnose_probabilities(
-            self.classes, self.labels_zh, logits, self.temperature, crop, self.is_field_model
+            self.classes,
+            self.labels_zh,
+            logits,
+            self.temperature,
+            crop,
+            self.is_field_model,
+            scope_codes=getattr(self, "scope_codes", None),
         )
+        if plan.get("out_of_scope"):
+            return {
+                "out_of_scope": True,
+                "uncertain": True,
+                "reason": OUT_OF_SCOPE_REASON,
+                "top3": [],
+                "distribution": [],
+            }
         global_probs = plan["global_probs"]
         cond_map = plan["cond_map"]
         order = plan["order"]
@@ -544,6 +657,8 @@ class VisionEngine:
         with torch.inference_mode():
             logits = self.model(tensor).float().cpu().numpy()[0]
         result = self.classify_logits(logits, crop)
+        if result.get("out_of_scope"):
+            return {"ok": True, **result}
         result["uncertain"] = bool(result["uncertain"] or not quality["pass"])
         top_idx = self.classes.index(result["label"])
 
@@ -586,12 +701,16 @@ class VisionEngine:
             )
         sims = self.case_emb @ query
         order = np.argsort(-sims)
+        scope_codes = getattr(self, "scope_codes", None)
+        allowed_labels = set(scope_codes) if scope_codes else None
 
         matches: list[dict] = []
         for raw_idx in order:
             if len(matches) >= k:
                 break
             idx = int(raw_idx)
+            if allowed_labels is not None and self.case_labels[idx] not in allowed_labels:
+                continue
             case_path = self.case_paths[idx]
             name = safe_image_name("case", content_digest(case_path))
             dest = IMAGES_DIR / name

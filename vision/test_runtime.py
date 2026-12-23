@@ -200,5 +200,245 @@ class ManifestAndOodTests(unittest.TestCase):
                 engine.op_quality(rel_path)
 
 
+class FieldScopeTests(unittest.TestCase):
+    SCOPE = worker._load_field_scope()
+    EXTRA = [
+        "apple__mosaic_virus",
+        "bean__mosaic_virus",
+        "corn__gray_leaf_spot",
+        "cucumber__bacterial_wilt",
+        "grape__leaf_spot",
+        "tomato__bacterial_leaf_spot",
+        "tomato__late_blight",
+        "tomato__septoria_leaf_spot",
+    ]
+    CLASSES = SCOPE + EXTRA
+    ZH = {code: code for code in CLASSES}
+
+    def _engine(self) -> worker.VisionEngine:
+        engine = worker.VisionEngine.__new__(worker.VisionEngine)
+        engine.classes = list(self.CLASSES)
+        engine.labels_zh = dict(self.ZH)
+        engine.temperature = 1.0
+        engine.threshold = 0.6
+        engine.is_field_model = True
+        engine.scope_enabled = True
+        engine.scope_codes = list(self.SCOPE)
+        return engine
+
+    def _logits(self, *ranked: str) -> np.ndarray:
+        values = np.zeros(len(self.CLASSES), dtype=np.float64)
+        for score, code in zip((9.0, 6.0, 3.0, 1.0), ranked):
+            values[self.CLASSES.index(code)] = score
+        return values
+
+    def test_scope_file_is_eighteen_classes_across_six_crops(self) -> None:
+        self.assertEqual(len(self.SCOPE), 18)
+        crops: dict[str, int] = {}
+        for code in self.SCOPE:
+            crops[code.split("__", 1)[0]] = crops.get(code.split("__", 1)[0], 0) + 1
+        self.assertEqual(len(crops), 6)
+        self.assertTrue(all(count == 3 for count in crops.values()))
+
+    def test_global_unsupported_top_is_rejected_without_label(self) -> None:
+        engine = self._engine()
+        result = engine.classify_logits(self._logits("tomato__late_blight", "tomato__healthy"))
+        self.assertTrue(result["out_of_scope"])
+        self.assertTrue(result["uncertain"])
+        self.assertEqual(result["top3"], [])
+        self.assertEqual(result["distribution"], [])
+        self.assertNotIn("label", result)
+        self.assertNotIn("label_zh", result)
+        self.assertNotIn("heatmap", result)
+        self.assertTrue(result["reason"])
+        self.assertNotIn("late_blight", result["reason"])
+        self.assertNotIn("晚疫", result["reason"])
+
+    def test_crop_unsupported_top_is_rejected_even_with_scoped_runner_up(self) -> None:
+        engine = self._engine()
+        result = engine.classify_logits(
+            self._logits("tomato__late_blight", "tomato__healthy"), crop="tomato"
+        )
+        self.assertTrue(result["out_of_scope"])
+        self.assertNotIn("label", result)
+        self.assertEqual(result["distribution"], [])
+
+    def test_scoped_global_distribution_only_contains_supported_classes(self) -> None:
+        engine = self._engine()
+        logits = self._logits("apple__rust", "apple__mosaic_virus", "tomato__late_blight")
+        result = engine.classify_logits(logits)
+        self.assertFalse(result.get("out_of_scope"))
+        self.assertEqual(result["label"], "apple__rust")
+        self.assertEqual(len(result["distribution"]), 18)
+        self.assertEqual(len(result["top3"]), 3)
+        self.assertTrue(all(item["label"] in self.SCOPE for item in result["distribution"]))
+        probs = worker.softmax_np(logits[None, :], 1.0)[0]
+        self.assertAlmostEqual(result["confidence"], round(float(probs[self.CLASSES.index("apple__rust")]), 4))
+
+    def test_crop_conflict_keeps_global_confidence_and_three_class_conditional(self) -> None:
+        engine = self._engine()
+        logits = self._logits("apple__rust", "tomato__healthy", "tomato__early_blight")
+        result = engine.classify_logits(logits, crop="tomato")
+        self.assertFalse(result.get("out_of_scope"))
+        self.assertTrue(result["crop"]["global_conflict"])
+        self.assertTrue(result["crop"]["warning"])
+        self.assertTrue(result["uncertain"])
+        self.assertEqual(result["crop"]["class_count"], 3)
+        self.assertEqual(result["label"], "tomato__healthy")
+        self.assertEqual(result["global_label"], "apple__rust")
+        self.assertEqual(len(result["distribution"]), 3)
+        self.assertTrue(all(item["label"] in self.SCOPE for item in result["distribution"]))
+        self.assertTrue(all(item["label"].startswith("tomato__") for item in result["distribution"]))
+        self.assertAlmostEqual(
+            sum(item["conditional_confidence"] for item in result["distribution"]), 1.0, places=3
+        )
+        probs = worker.softmax_np(logits[None, :], 1.0)[0]
+        self.assertAlmostEqual(
+            result["confidence"], round(float(probs[self.CLASSES.index("tomato__healthy")]), 4)
+        )
+        self.assertAlmostEqual(result["confidence"], result["distribution"][0]["confidence"])
+
+    def test_unsupported_global_top_rejects_even_with_supported_crop_top(self) -> None:
+        engine = self._engine()
+        logits = self._logits("apple__mosaic_virus", "tomato__healthy", "tomato__early_blight")
+        result = engine.classify_logits(logits, crop="tomato")
+        self.assertTrue(result["out_of_scope"])
+        self.assertTrue(result["uncertain"])
+        self.assertEqual(result["top3"], [])
+        self.assertEqual(result["distribution"], [])
+        self.assertNotIn("label", result)
+        self.assertNotIn("mosaic", result["reason"])
+        self.assertNotIn("healthy", result["reason"])
+
+    def test_scope_class_table_mismatch_fails_explicitly(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "不一致"):
+            worker._validate_scope_classes(self.SCOPE[:-1], self.SCOPE)
+        with self.assertRaisesRegex(RuntimeError, "不一致"):
+            worker._validate_scope_classes(self.SCOPE + ["apple__rust"], self.SCOPE)
+
+    def test_model_class_table_mismatch_fails_before_checkpoint_load(self) -> None:
+        with tempfile.TemporaryDirectory(dir=".cache") as tmp:
+            d = Path(tmp).resolve() / "artifacts"
+            d.mkdir(parents=True)
+            (d / "metrics.json").write_text(
+                json.dumps({"config": {"backbone": "efficientnet_b0", "data_csv": "data/field_split.csv"}}),
+                encoding="utf-8",
+            )
+            (d / "best.pt").write_bytes(b"x")
+            (d / "calibration.json").write_text("{}", encoding="utf-8")
+            (d / "label_map.json").write_text(
+                json.dumps({"classes": [{"code": c, "zh": c} for c in self.SCOPE[:-1]]}),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(
+                os.environ,
+                {"GREENWISE_VISION_DIR": str(d), "GREENWISE_FIELD_SCOPE": "1"},
+            ), mock.patch.object(worker, "_artifacts_complete", return_value=True), mock.patch.object(
+                worker, "load_checkpoint", side_effect=AssertionError("checkpoint must not load")
+            ):
+                engine = worker.VisionEngine()
+                with self.assertRaisesRegex(RuntimeError, "不一致"):
+                    engine._ensure_model()
+
+    def test_scope_rejects_wrong_backbone_or_non_field_model(self) -> None:
+        with tempfile.TemporaryDirectory(dir=".cache") as tmp:
+            d = Path(tmp).resolve() / "artifacts"
+            d.mkdir(parents=True)
+            with mock.patch.dict(
+                os.environ,
+                {"GREENWISE_VISION_DIR": str(d), "GREENWISE_FIELD_SCOPE": "1"},
+            ):
+                (d / "metrics.json").write_text(
+                    json.dumps({"config": {"backbone": "resnet18", "data_csv": "data/field_split.csv"}}),
+                    encoding="utf-8",
+                )
+                engine = worker.VisionEngine()
+                with self.assertRaisesRegex(RuntimeError, "主干"):
+                    engine._ensure_metadata()
+                with self.assertRaisesRegex(RuntimeError, "主干"):
+                    engine._ensure_metadata()
+                (d / "metrics.json").write_text(
+                    json.dumps({"config": {"backbone": "efficientnet_b0", "data_csv": "data/split.csv"}}),
+                    encoding="utf-8",
+                )
+                engine = worker.VisionEngine()
+                with self.assertRaisesRegex(RuntimeError, "田间"):
+                    engine._ensure_metadata()
+
+    def test_scope_disabled_keeps_legacy_behaviour(self) -> None:
+        logits = self._logits("tomato__late_blight", "tomato__healthy")
+        plan = worker._diagnose_probabilities(self.CLASSES, self.ZH, logits, 1.0, None, True)
+        self.assertFalse(plan["out_of_scope"])
+        self.assertEqual(plan["top_idx"], self.CLASSES.index("tomato__late_blight"))
+        self.assertEqual(len(plan["distribution"] if "distribution" in plan else plan["order"]), 26)
+
+    def test_similar_cases_only_include_scoped_labels(self) -> None:
+        import torch
+
+        engine = self._engine()
+        engine.case_emb = np.array(
+            [[1.0, 0.0], [0.8, 0.6], [0.0, 1.0], [0.6, 0.8]], dtype=np.float32
+        )
+        engine.case_labels = [
+            "tomato__late_blight",
+            "apple__healthy",
+            "apple__mosaic_virus",
+            "tomato__healthy",
+        ]
+        engine.case_paths = ["a.jpg", "b.jpg", "c.jpg", "d.jpg"]
+        engine.device = torch.device("cpu")
+        engine.model = object()
+        image = Image.new("RGB", (32, 32), (40, 160, 40))
+        with mock.patch.object(worker, "resolve_project_path", return_value=Path("dummy.jpg")), mock.patch.object(
+            worker, "load_image_rgb", return_value=image
+        ), mock.patch.object(worker, "center_crop_rgb", return_value=image), mock.patch.object(
+            worker, "image_to_tensor", return_value=torch.zeros(1, 3, 224, 224)
+        ), mock.patch.object(
+            worker, "forward_features", return_value=torch.tensor([[1.0, 0.0]])
+        ), mock.patch.object(
+            worker, "atomic_save_image"
+        ), mock.patch.object(
+            worker.VisionEngine, "_ensure_model", lambda self: None
+        ), mock.patch.object(
+            worker.VisionEngine, "_ensure_cases", lambda self: None
+        ):
+            result = engine.op_similar("dummy.jpg", k=2)
+        self.assertEqual([m["label"] for m in result["matches"]], ["apple__healthy", "tomato__healthy"])
+
+    def test_diagnose_out_of_scope_skips_gradcam_and_heatmap(self) -> None:
+        import torch
+
+        engine = self._engine()
+        engine.device = torch.device("cpu")
+        logits = self._logits("tomato__late_blight", "tomato__healthy")
+        engine.model = mock.Mock(return_value=torch.tensor(np.asarray([logits]), dtype=torch.float32))
+        engine.gradcam = mock.Mock()
+        engine.gradcam.generate.side_effect = AssertionError("GradCAM must not run")
+        image = Image.new("RGB", (32, 32), (40, 160, 40))
+        with mock.patch.object(worker, "resolve_project_path", return_value=Path("dummy.jpg")), mock.patch.object(
+            worker, "load_image_rgb", return_value=image
+        ), mock.patch.object(worker, "center_crop_rgb", return_value=image), mock.patch.object(
+            worker, "image_to_tensor", return_value=torch.zeros(1, 3, 224, 224)
+        ), mock.patch.object(
+            worker.VisionEngine,
+            "_assess",
+            lambda self, img: {"pass": True, "reason": "图像质量合格"},
+        ), mock.patch.object(
+            worker.VisionEngine, "_ensure_model", lambda self: None
+        ), mock.patch.object(
+            worker, "atomic_save_image"
+        ) as save:
+            result = engine.op_diagnose("dummy.jpg")
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["out_of_scope"])
+        self.assertTrue(result["uncertain"])
+        self.assertEqual(result["top3"], [])
+        self.assertEqual(result["distribution"], [])
+        self.assertNotIn("label", result)
+        self.assertNotIn("heatmap", result)
+        engine.gradcam.generate.assert_not_called()
+        save.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
