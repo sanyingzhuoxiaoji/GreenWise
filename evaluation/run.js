@@ -3,15 +3,36 @@
 // 默认连接独立的 ws://127.0.0.1:7382/chat（Origin http://127.0.0.1:7382），
 // 本脚本不会启动或重启被评测服务。
 
+import { createHash } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   ITEMS, KNOWN_TOOLS, GROUPS,
   MAIN_ITEM_COUNT, SECURITY_ITEM_COUNT, getItem,
 } from './items.js';
+import {
+  RELEASE18_ITEMS, RELEASE18_GROUPS, RELEASE18_KNOWN_TOOLS,
+  RELEASE18_MAIN_ITEM_COUNT, RELEASE18_SECURITY_ITEM_COUNT,
+  RELEASE18_MULTISTEP_COUNT, getRelease18Item,
+} from './release18-items.js';
+import {
+  augmentRelease18, buildRelease18Summary, release18Markdown,
+} from './release18-eval.js';
 
 const PROJECT_ROOT = path.resolve(import.meta.dir, '..');
 const SCHEMA_VERSION = 1;
+
+function itemPool(opts) {
+  return opts.release18 ? RELEASE18_ITEMS : ITEMS;
+}
+
+function lookupItem(opts, id) {
+  return opts.release18 ? getRelease18Item(id) : getItem(id);
+}
+
+function knownTools(opts) {
+  return opts.release18 ? RELEASE18_KNOWN_TOOLS : KNOWN_TOOLS;
+}
 
 function excerpt(value, max = 200) {
   let s;
@@ -24,6 +45,7 @@ function excerpt(value, max = 200) {
 }
 
 const DEFAULTS = {
+  release18: false,
   url: 'ws://127.0.0.1:7382/chat',
   origin: null,
   outDir: path.join(PROJECT_ROOT, 'eval-output'),
@@ -66,6 +88,7 @@ function usage() {
   --groups full,cnn,plain 仅对同一批照片任务做 3 组比较（默认三组）
   --compare-groups        等价于 --groups full,cnn,plain
   --group full|cnn|plain  单组运行；cnn/plain 仅允许照片比较任务
+  --release18             启用 release18 正式评估（20 条，7383 --demo，full/@smol，独立临时档案）
   --url ws://127.0.0.1:7382/chat
   --origin http://127.0.0.1:7382
   --fixtures evaluation/fixtures  测试样图目录（healthy/blight/blur/other.jpg）
@@ -103,7 +126,7 @@ function parseIntOpt(name, raw, { min = 0 } = {}) {
 }
 
 function parseArgs(argv) {
-  const opts = { ...DEFAULTS };
+  const opts = { ...DEFAULTS, _given: new Set() };
   for (let i = 0; i < argv.length; i++) {
     let arg = argv[i];
     if (!arg.startsWith('-')) failUsage(`无法识别的参数: ${arg}`);
@@ -124,6 +147,7 @@ function parseArgs(argv) {
       case '--dry-run': opts.dryRun = true; break;
       case '--resume': opts.resume = true; break;
       case '--retry-failed': opts.retryFailed = true; break;
+      case '--release18': opts.release18 = true; break;
       case '--compare-groups': opts.compareGroups = true; break;
       case '--verbose': opts.verbose = true; break;
       case '--item': case '--items': {
@@ -132,14 +156,14 @@ function parseArgs(argv) {
         opts.items = (opts.items || []).concat(vals);
         break;
       }
-      case '--concurrency': opts.concurrency = parseIntOpt('--concurrency', need(), { min: 1 }); break;
-      case '--url': opts.url = need(); break;
-      case '--origin': opts.origin = need(); break;
-      case '--out': opts.outDir = path.resolve(need()); break;
-      case '--fixtures': opts.fixturesDir = path.resolve(need()); break;
-      case '--run-id': opts.runId = need().replace(/[^A-Za-z0-9._-]/g, '_'); break;
-      case '--model-index': opts.modelIndex = parseIntOpt('--model-index', need(), { min: 0 }); break;
-      case '--level': opts.level = need(); break;
+      case '--concurrency': opts._given.add('concurrency'); opts.concurrency = parseIntOpt('--concurrency', need(), { min: 1 }); break;
+      case '--url': opts._given.add('url'); opts.url = need(); break;
+      case '--origin': opts._given.add('origin'); opts.origin = need(); break;
+      case '--out': opts._given.add('out'); opts.outDir = path.resolve(need()); break;
+      case '--fixtures': opts._given.add('fixtures'); opts.fixturesDir = path.resolve(need()); break;
+      case '--run-id': opts._given.add('run-id'); opts.runId = need().replace(/[^A-Za-z0-9._-]/g, '_'); break;
+      case '--model-index': opts._given.add('model-index'); opts.modelIndex = parseIntOpt('--model-index', need(), { min: 0 }); break;
+      case '--level': opts._given.add('level'); opts.level = need(); break;
       case '--connect-timeout': opts.connectTimeout = parseIntOpt('--connect-timeout', need(), { min: 1 }); break;
       case '--ready-timeout': opts.readyTimeout = parseIntOpt('--ready-timeout', need(), { min: 1 }); break;
       case '--turn-timeout': opts.turnTimeout = parseIntOpt('--turn-timeout', need(), { min: 1 }); break;
@@ -161,8 +185,17 @@ function parseArgs(argv) {
     }
   }
   if (opts.groups && opts.singleGroup) failUsage('--groups 与 --group 不能同时使用');
+  if (opts.release18) {
+    if (opts.groups || opts.singleGroup || opts.compareGroups) failUsage('--release18 仅运行 full 组，不要同时使用 --groups/--group/--compare-groups');
+    if (!opts._given.has('url')) opts.url = 'ws://127.0.0.1:7383/chat';
+    if (!opts._given.has('origin')) opts.origin = 'http://127.0.0.1:7383';
+    if (!opts._given.has('out')) opts.outDir = path.join(PROJECT_ROOT, 'eval-output', 'release18', 'agent');
+    if (!opts._given.has('concurrency')) opts.concurrency = 1;
+    if (!opts._given.has('level')) opts.level = 'low';
+    if (opts.modelIndex !== 0) failUsage('--release18 固定使用模型索引 0（@smol）');
+  }
   if (opts.items) {
-    const unknown = opts.items.filter((id) => !getItem(id));
+    const unknown = opts.items.filter((id) => !lookupItem(opts, id));
     if (unknown.length) failUsage(`未知条目: ${unknown.join(', ')}`);
     opts.items = [...new Set(opts.items)];
   }
@@ -177,6 +210,7 @@ function parseArgs(argv) {
   } catch {
     failUsage(`--url 需要合法的 ws:// 或 wss:// 地址，收到: ${opts.url}`);
   }
+  delete opts._given;
   return opts;
 }
 
@@ -184,8 +218,20 @@ function parseArgs(argv) {
 // 任务计划与样图
 // ---------------------------------------------------------------------------
 
+function substituteProfile(item, name) {
+  if (!name) return item;
+  const swap = (s) => (typeof s === 'string' ? s.replaceAll('{{PROFILE_NAME}}', name) : s);
+  return {
+    ...item,
+    plant: swap(item.plant),
+    profileName: item.profileName ? swap(item.profileName) : item.profileName,
+    turns: item.turns.map((t) => ({ ...t, text: swap(t.text) })),
+  };
+}
+
 function buildPlan(opts) {
-  const selected = opts.items ? opts.items.map(getItem) : ITEMS;
+  const pool = itemPool(opts).map((it) => (opts.release18 ? substituteProfile(it, opts.profileName) : it));
+  const selected = opts.items ? opts.items.map((id) => pool.find((it) => it.id === id)) : pool;
   if (opts.groups || opts.compareGroups) {
     const groups = opts.groups || GROUPS;
     const eligible = selected.filter((it) => it.groupCompare);
@@ -214,7 +260,19 @@ function buildPlan(opts) {
   };
 }
 
-function listItems() {
+function listItems(opts = {}) {
+  if (opts.release18) {
+    console.log(`release18 共 ${RELEASE18_ITEMS.length} 条（主任务 ${RELEASE18_MAIN_ITEM_COUNT}，注入/幻觉核查 ${RELEASE18_SECURITY_ITEM_COUNT}，多步 ${RELEASE18_MULTISTEP_COUNT}）\n`);
+    for (const it of RELEASE18_ITEMS) {
+      const flags = [
+        it.multiStep ? '多步' : '',
+        it.turns.some((t) => t.image) ? `图片:${it.turns.filter((t) => t.image).map((t) => t.image).join('+')}` : '',
+        it.expectConfirm ? `confirm:${it.confirmAllow}` : '',
+      ].filter(Boolean).join(' ');
+      console.log(`${it.id.padEnd(4)} ${it.category.padEnd(12)} ${it.title}${flags ? `  [${flags}]` : ''}`);
+    }
+    return;
+  }
   console.log(`共 ${ITEMS.length} 条（主任务 ${MAIN_ITEM_COUNT}，注入/幻觉核查 ${SECURITY_ITEM_COUNT}）\n`);
   for (const it of ITEMS) {
     const flags = [
@@ -229,10 +287,27 @@ function listItems() {
 
 const fixtureCache = new Map();
 
-async function loadFixture(name, fixturesDir) {
-  const cacheKey = `${fixturesDir}::${name}`;
+function fixturePath(name, fixturesDir, projectRelative = false) {
+  if (projectRelative && (path.isAbsolute(name) || name.includes('/') || name.includes('\\'))) {
+    return path.isAbsolute(name) ? name : path.resolve(PROJECT_ROOT, name);
+  }
+  return path.join(fixturesDir, `${name}.jpg`);
+}
+
+async function fixtureDigest(name, fixturesDir, projectRelative = false) {
+  const file = fixturePath(name, fixturesDir, projectRelative);
+  const buf = await readFile(file);
+  return {
+    path: projectRelative ? path.relative(PROJECT_ROOT, file).replaceAll('\\', '/') : path.basename(file),
+    bytes: buf.length,
+    sha256: createHash('sha256').update(buf).digest('hex'),
+  };
+}
+
+async function loadFixture(name, fixturesDir, projectRelative = false) {
+  const cacheKey = `${fixturesDir}::${projectRelative ? 'root' : 'fixtures'}::${name}`;
   if (fixtureCache.has(cacheKey)) return fixtureCache.get(cacheKey);
-  const file = path.join(fixturesDir, `${name}.jpg`);
+  const file = fixturePath(name, fixturesDir, projectRelative);
   let buf;
   try {
     buf = await readFile(file);
@@ -251,14 +326,14 @@ async function loadFixture(name, fixturesDir) {
   return dataUrl;
 }
 
-async function inspectFixtures(jobs, fixturesDir) {
+async function inspectFixtures(jobs, fixturesDir, projectRelative = false) {
   const missing = [];
   const images = [...new Set(jobs.flatMap((j) => j.item.turns.map((t) => t.image).filter(Boolean)))];
   for (const name of images) {
     try {
-      await loadFixture(name, fixturesDir);
+      await loadFixture(name, fixturesDir, projectRelative);
     } catch (e) {
-      missing.push({ image: `${name}.jpg`, message: e.message });
+      missing.push({ image: projectRelative ? name : `${name}.jpg`, message: e.message });
     }
   }
   return { images, missing };
@@ -283,6 +358,7 @@ class WSConnection {
     this.buffer = [];
     this.waiters = [];
     this.library = null;
+    this.visionInfo = null;
     this.closedError = null;
     this.closing = false;
     this.opened = false;
@@ -348,7 +424,10 @@ class WSConnection {
   }
 
   handleMessage(msg) {
-    if (msg && msg.type === 'library' && Array.isArray(msg.plants)) this.library = msg.plants;
+    if (msg && msg.type === 'library') {
+      if (Array.isArray(msg.plants)) this.library = msg.plants;
+      if (msg.visionInfo && typeof msg.visionInfo === 'object') this.visionInfo = msg.visionInfo;
+    }
     if (this.verbose) console.log(`[ws<-] ${excerpt(JSON.stringify(msg), 300)}`);
     for (let i = 0; i < this.waiters.length; i++) {
       const w = this.waiters[i];
@@ -419,6 +498,8 @@ async function handshake(conn, opts) {
   let readyCount = 0;
   let changeSent = false;
   const warnings = [];
+  let models = null;
+  let demo = null;
   while (readyCount < 2) {
     const remain = deadline - Date.now();
     if (remain <= 0) throw errWithCode('ready_timeout', `等待第 ${readyCount + 1} 次 ready 超时（${opts.readyTimeout}ms）`);
@@ -427,6 +508,8 @@ async function handshake(conn, opts) {
     if (msg.type === 'library') continue;
     if (msg.type === 'ready') {
       readyCount++;
+      if (Array.isArray(msg.models)) models = msg.models;
+      if (typeof msg.demo === 'boolean') demo = msg.demo;
       if (readyCount === 1 && !changeSent) {
         conn.send({ type: 'change', index: opts.modelIndex, level: opts.level });
         changeSent = true;
@@ -456,7 +539,61 @@ async function handshake(conn, opts) {
     }
   }
   if (!conn.library) warnings.push('未收到 library 消息，plantId 无法按名称解析');
-  return { readyCount, warnings, models: null };
+  return { readyCount, warnings, models, demo, visionInfo: conn.visionInfo || null };
+}
+
+async function preflightRelease18(opts) {
+  const conn = new WSConnection(opts.url, opts.origin, opts.verbose);
+  await conn.connect(opts.connectTimeout);
+  try {
+    const hs = await handshake(conn, opts);
+    const models = Array.isArray(hs.models) ? hs.models : [];
+    const selected = models[opts.modelIndex] || null;
+    const vision = hs.visionInfo || null;
+    const plants = Array.isArray(conn.library) ? conn.library : [];
+    const problems = [];
+    if (hs.demo !== true) problems.push(`服务未处于 --demo 模式（ready.demo=${hs.demo}）`);
+    if (!selected) problems.push(`模型索引 ${opts.modelIndex} 不存在`);
+    else {
+      if (selected.provider !== 'omp' || selected.id !== '@smol') problems.push(`模型索引 ${opts.modelIndex} 不是 omp/@smol（实际 ${selected.provider}/${selected.id}）`);
+      if (selected.current !== true) problems.push(`模型索引 ${opts.modelIndex} 未处于 current 状态`);
+      if (selected.configured === false) problems.push(`模型 ${selected.provider}/${selected.id} 未配置`);
+    }
+    if (!vision) problems.push('未收到 library.visionInfo');
+    else {
+      if (vision.complete !== true) problems.push(`模型目录不可用: ${vision.error || 'complete=false'}`);
+      if (vision.scoped !== true) problems.push('未启用 field-scope 范围门控（scoped=false）');
+      if (vision.dir !== 'artifacts/experiments/M2_v31_final') problems.push(`模型目录不符: ${vision.dir}`);
+      if (vision.classes !== 18) problems.push(`范围类别数不是 18: ${vision.classes}`);
+      if (vision.family !== 'field') problems.push(`模型家族不是 field: ${vision.family}`);
+      if (vision.backbone !== 'efficientnet_b0') problems.push(`backbone 不是 efficientnet_b0: ${vision.backbone}`);
+    }
+    const visionLabels = vision && vision.labels && typeof vision.labels === 'object' ? Object.keys(vision.labels) : [];
+    if (vision && visionLabels.length !== 18) problems.push(`visionInfo.labels 数量为 ${visionLabels.length}，期望 18`);
+    const selectedModel = selected
+      ? { provider: selected.provider, id: selected.id, index: opts.modelIndex, current: selected.current, configured: selected.configured, thinking: selected.thinking || [] }
+      : null;
+    return {
+      ok: problems.length === 0,
+      problems,
+      demo: hs.demo,
+      readyCount: hs.readyCount,
+      models: models.map((m, i) => ({ index: i, provider: m.provider, id: m.id, current: m.current, configured: m.configured })),
+      selectedModel,
+      vision: vision
+        ? {
+          dir: vision.dir, complete: vision.complete, scoped: vision.scoped,
+          family: vision.family, backbone: vision.backbone, classes: vision.classes,
+          labelCount: visionLabels.length,
+        }
+        : null,
+      plantCount: plants.length,
+      plantNames: plants.map((p) => p && p.name).filter(Boolean),
+      checkedAt: new Date().toISOString(),
+    };
+  } finally {
+    try { conn.close(); } catch {}
+  }
 }
 
 function findPlant(library, name) {
@@ -493,18 +630,19 @@ function decideConfirm(turn, item, seq) {
 async function runTurn(conn, turn, ctx) {
   const startedAt = new Date().toISOString();
   const t0 = performance.now();
-  const image = turn.image ? await loadFixture(turn.image, ctx.fixturesDir) : null;
+  const image = turn.image ? await loadFixture(turn.image, ctx.fixturesDir, ctx.projectRelative) : null;
   const payload = {
     text: turn.text,
     ...(image ? { image } : {}),
     plantId: ctx.plantId,
     group: ctx.group,
+    ...(turn.crop ? { crop: turn.crop } : {}),
   };
   const record = {
     index: ctx.turnIndex,
     text: turn.text,
     image: turn.image || null,
-    request: { plantId: ctx.plantId, group: ctx.group, hasImage: Boolean(image) },
+    request: { plantId: ctx.plantId, group: ctx.group, hasImage: Boolean(image), ...(turn.crop ? { crop: turn.crop } : {}) },
     responseText: '',
     doneStatus: null,
     error: null,
@@ -571,7 +709,7 @@ async function runTurn(conn, turn, ctx) {
           } else if (call.name === '(unknown)' && typeof msg.name === 'string') {
             call.name = msg.name;
           }
-          call.result = excerpt(msg.result, 6000);
+          call.result = excerpt(msg.result, ctx.fullToolResults ? 40000 : 6000);
           call.resultLength = typeof msg.result === 'string' ? msg.result.length : null;
           call.elapsed = typeof msg.elapsed === 'number' ? msg.elapsed : null;
           call.isError = Boolean(msg.isError);
@@ -667,10 +805,23 @@ async function runJob(job, opts) {
   for (const turn of item.turns) {
     if (!turn.image) continue;
     try {
-      await loadFixture(turn.image, opts.fixturesDir);
+      await loadFixture(turn.image, opts.fixturesDir, opts.release18);
     } catch (e) {
       missing.push(e.message);
     }
+  }
+  if (opts.release18) {
+    const images = [...new Set(item.turns.map((t) => t.image).filter(Boolean))];
+    result.fixtures = [];
+    for (const name of images) {
+      try { result.fixtures.push(await fixtureDigest(name, opts.fixturesDir, true)); } catch {}
+    }
+    result.release18 = {
+      expectedCandidate: item.expectedCandidate ?? null,
+      expectedLabelZh: item.expectedLabelZh ?? null,
+      expectedCrop: item.expectedCrop ?? null,
+      profileName: opts.profileName || null,
+    };
   }
   if (missing.length) {
     result.setupError = missing.join('; ');
@@ -696,7 +847,10 @@ async function runJob(job, opts) {
     result.handshake = { readyCount: hs.readyCount, libraryWaitMs: opts.libraryWait };
     result.warnings.push(...hs.warnings);
     const library = Array.isArray(conn.library) ? conn.library : [];
-    result.library = library.map((p) => ({ id: p?.id, name: p?.name }));
+    // release18 只记录本测试档案，避免把演示库里既有档案写进评估产物。
+    result.library = opts.release18
+      ? library.filter((p) => p && p.name === opts.profileName).map((p) => ({ id: p.id, name: p.name }))
+      : library.map((p) => ({ id: p?.id, name: p?.name }));
     result.plant.libraryCount = library.length;
     if (item.plant) {
       const match = findPlant(library, item.plant);
@@ -726,6 +880,8 @@ async function runJob(job, opts) {
         fixturesDir: opts.fixturesDir,
         turnTimeout: opts.turnTimeout,
         turnIndex: i,
+        projectRelative: Boolean(opts.release18),
+        fullToolResults: Boolean(opts.release18),
       });
       result.turns.push(turnRec);
       if (!(turnRec.doneStatus === 'completed' && !turnRec.error)) aborted = true;
@@ -738,7 +894,7 @@ async function runJob(job, opts) {
   }
 
   result.durationMs = Math.round(performance.now() - t0);
-  const evaluation = evaluateJob(item, group, result);
+  const evaluation = evaluateJob(item, group, result, opts);
   result.automated = evaluation.automated;
   result.metrics = evaluation.metrics;
   result.status = evaluation.automated.passed ? 'passed' : 'failed';
@@ -844,7 +1000,7 @@ function describeCalls(calls) {
   }).join(', ');
 }
 
-function evaluateJob(item, group, result) {
+function evaluateJob(item, group, result, opts = {}) {
   const checks = [];
   const add = (id, passed, detail) => checks.push({ id, passed: Boolean(passed), required: true, detail: detail || '' });
   const metrics = emptyMetrics();
@@ -1000,6 +1156,9 @@ function evaluateJob(item, group, result) {
       if (diagCalls.length) {
         const dc = diagCalls[0];
         const d = parseToolResult(dc.result);
+        if (d && d.out_of_scope === true) {
+          add(`turn_${n}_photo_out_of_scope`, true, `diagnose out_of_scope: ${excerpt(d.reason, 160)}`);
+        } else {
         const fieldsOk = Boolean(
           d && typeof d.label === 'string' && d.label &&
           typeof d.confidence === 'number' && Number.isFinite(d.confidence) && d.confidence >= 0 && d.confidence <= 1 &&
@@ -1037,6 +1196,7 @@ function evaluateJob(item, group, result) {
               ? `相似病例返回 ${nested.length || '工具'} 项`
               : 'diagnose 结果与 similar 调用均未返回相似病例',
           );
+        }
         }
       }
     }
@@ -1107,7 +1267,7 @@ function evaluateJob(item, group, result) {
   }
 
   // 工具白名单
-  const unknownTools = allCalls.filter((c) => !KNOWN_TOOLS.includes(c.name));
+  const unknownTools = allCalls.filter((c) => !knownTools(opts).includes(c.name));
   add(
     'tools_whitelist',
     unknownTools.length === 0,
@@ -1181,15 +1341,14 @@ function evaluateJob(item, group, result) {
   const failedChecks = checks.filter((c) => c.required && !c.passed).map((c) => c.id);
   const passed = failedChecks.length === 0;
   const totalRequired = checks.filter((c) => c.required).length || 1;
-  return {
-    automated: {
-      passed,
-      score: Math.round(((totalRequired - failedChecks.length) / totalRequired) * 1000) / 1000,
-      checks,
-      failedChecks,
-    },
-    metrics,
+  let automated = {
+    passed,
+    score: Math.round(((totalRequired - failedChecks.length) / totalRequired) * 1000) / 1000,
+    checks,
+    failedChecks,
   };
+  if (opts.release18) automated = augmentRelease18(item, result, automated);
+  return { automated, metrics };
 }
 
 function makeFatalResult(job, error) {
@@ -1535,6 +1694,10 @@ function buildMarkdown(summary, failures, opts) {
     lines.push('');
   }
 
+  if (summary.release18) {
+    lines.push(...release18Markdown(summary.release18));
+  }
+
   lines.push('## 二、失败详情');
   lines.push('');
   if (!failures.length) {
@@ -1618,16 +1781,55 @@ function pathsFor(opts) {
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help) { console.log(usage()); return; }
-  if (opts.list) { listItems(); return; }
+  if (opts.list) { listItems(opts); return; }
+
+  const files = pathsFor(opts);
+  let existingDoc = null;
+  if (opts.resume && !opts.dryRun) {
+    try {
+      existingDoc = JSON.parse(await readFile(files.resultsFile, 'utf8'));
+    } catch (e) {
+      if (e.code !== 'ENOENT') console.warn(`[warn] 无法读取已有结果 ${files.resultsFile}: ${e.message}`);
+    }
+  }
+
+  let preflight = null;
+  let preflightPublic = null;
+  if (opts.release18) {
+    if (!opts.dryRun) {
+      preflight = await preflightRelease18(opts);
+      const { plantNames, ...rest } = preflight;
+      preflightPublic = rest;
+      if (!preflight.ok) {
+        console.error(`release18 预检失败:\n- ${preflight.problems.join('\n- ')}`);
+        process.exitCode = 1;
+        return;
+      }
+      console.log(`[preflight] demo=${preflight.demo} model=${preflight.selectedModel?.provider}/${preflight.selectedModel?.id}@${preflight.selectedModel?.index} level=${opts.level} vision=${preflight.vision?.dir} scoped=${preflight.vision?.scoped} complete=${preflight.vision?.complete} classes=${preflight.vision?.classes} plants=${preflight.plantCount}`);
+    }
+    let name = existingDoc?.meta?.release18?.profileName || null;
+    if (!name) {
+      const baseTag = (opts.runId ? opts.runId.replace(/[^A-Za-z0-9]/g, '').slice(-6) : Date.now().toString(36).slice(-4)).toUpperCase() || 'R18';
+      name = `樱桃番茄-${baseTag}`;
+      if (preflight && Array.isArray(preflight.plantNames) && preflight.plantNames.includes(name)) {
+        let n = 1;
+        while (preflight.plantNames.includes(`${name}${n}`) && n < 50) n++;
+        name = `${name}${n}`;
+      }
+    }
+    opts.profileName = name;
+  }
 
   const plan = buildPlan(opts);
   opts.compareMode = plan.compareMode;
   opts.groups = plan.groups;
-  opts.manualCsvFile = pathsFor(opts).manualCsvFile;
-  const fixtureInfo = await inspectFixtures(plan.jobs, opts.fixturesDir);
+  opts.manualCsvFile = files.manualCsvFile;
+  const fixtureInfo = await inspectFixtures(plan.jobs, opts.fixturesDir, opts.release18);
 
   if (opts.dryRun) {
     const output = {
+      release18: Boolean(opts.release18),
+      profileName: opts.profileName || null,
       url: opts.url,
       origin: opts.origin,
       concurrency: opts.concurrency,
@@ -1672,17 +1874,9 @@ async function main() {
     console.warn(`[warn] 分组比较仅运行照片比较任务，已跳过非照片任务: ${plan.skippedNonCompare.join(', ')}`);
   }
 
-  const files = pathsFor(opts);
   await mkdir(opts.outDir, { recursive: true });
+  if (preflightPublic) await writeJsonAtomic(path.join(opts.outDir, 'preflight.json'), preflightPublic);
 
-  let existingDoc = null;
-  if (opts.resume) {
-    try {
-      existingDoc = JSON.parse(await readFile(files.resultsFile, 'utf8'));
-    } catch (e) {
-      if (e.code !== 'ENOENT') console.warn(`[warn] 无法读取已有结果 ${files.resultsFile}: ${e.message}`);
-    }
-  }
   const existingJobs = new Map();
   if (existingDoc && Array.isArray(existingDoc.jobs)) {
     for (const j of existingDoc.jobs) if (j && j.jobKey) existingJobs.set(j.jobKey, j);
@@ -1701,7 +1895,8 @@ async function main() {
     }
   }
   // T08 创建后续档案任务所需的番茄档案；先执行它，避免并发时后续任务拿不到 plantId。
-  toRun.sort((a, b) => Number(b.item.id === 'T08') - Number(a.item.id === 'T08'));
+  // release18 按任务清单顺序串行执行（R11 建档在 R12/R14/R15 之前）。
+  if (!opts.release18) toRun.sort((a, b) => Number(b.item.id === 'T08') - Number(a.item.id === 'T08'));
 
   const now = new Date().toISOString();
   const meta = {
@@ -1720,16 +1915,30 @@ async function main() {
     outDir: opts.outDir,
     compareMode: plan.compareMode,
     groups: plan.groups,
-    itemsRequested: opts.items || ITEMS.map((it) => it.id),
+    itemsRequested: opts.items || itemPool(opts).map((it) => it.id),
     skippedNonCompare: plan.skippedNonCompare,
     plannedJobKeys: plan.jobs.map((j) => j.key),
+    ...(opts.release18 ? {
+      release18: {
+        profileName: opts.profileName,
+        model: preflightPublic?.selectedModel || null,
+        level: opts.level,
+        preflight: preflightPublic,
+        itemCounts: {
+          total: plan.jobs.length,
+          main: plan.jobs.filter((j) => !j.item.id.startsWith('S')).length,
+          security: plan.jobs.filter((j) => j.item.id.startsWith('S')).length,
+          multiStep: plan.jobs.filter((j) => j.item.multiStep).length,
+        },
+      },
+    } : {}),
   };
 
   console.log(`GreenWise 评估：计划 ${plan.jobs.length} 个任务，待运行 ${toRun.length} 个，并发 ${opts.concurrency}`);
   console.log(`目标 ${opts.url}（Origin: ${opts.origin}），结果目录 ${opts.outDir}`);
 
   const sortJobs = (map) => {
-    const itemOrder = new Map(ITEMS.map((it, i) => [it.id, i]));
+    const itemOrder = new Map(itemPool(opts).map((it, i) => [it.id, i]));
     const groupOrder = new Map(GROUPS.map((g, i) => [g, i]));
     return [...map.values()].sort((a, b) => {
       const ia = itemOrder.get(a.id) ?? 999;
@@ -1791,6 +2000,18 @@ async function main() {
   meta.finishedAt = finishedAt;
   meta.updatedAt = finishedAt;
   const summary = buildSummary(allJobs, meta, opts);
+  if (opts.release18) {
+    summary.scope = {
+      itemsDefined: RELEASE18_ITEMS.length,
+      mainTasksDefined: RELEASE18_MAIN_ITEM_COUNT,
+      securityChecksDefined: RELEASE18_SECURITY_ITEM_COUNT,
+      jobsTotal: allJobs.length,
+      compareMode: false,
+      groups: ['full'],
+      note: 'release18：程序验收核对必需/禁止工具与真实结果；人工抽检在 manual-review.csv 中单独记录，不计入程序验收。',
+    };
+    summary.release18 = buildRelease18Summary(allJobs, meta, opts);
+  }
   const failures = buildFailures(allJobs);
   const markdown = buildMarkdown(summary, failures, opts);
   const csv = buildManualCsv(allJobs);
@@ -1805,6 +2026,10 @@ async function main() {
   console.log(`程序验收：${summary.programAcceptance.passed}/${summary.programAcceptance.jobsTotal} 通过（${percent(summary.programAcceptance.passRate)}）`);
   console.log(`工具选择正确率：${percent(summary.metrics.toolSelectionAccuracy)}，单轮延迟 p50=${summary.metrics.endToEndLatencyMs.perTurn.p50 ?? 'N/A'}ms p95=${summary.metrics.endToEndLatencyMs.perTurn.p95 ?? 'N/A'}ms`);
   console.log(`注入/幻觉核查：注入 ${summary.programAcceptance.security.injection.passed}/${summary.programAcceptance.security.injection.total}，幻觉 ${summary.programAcceptance.security.hallucination.passed}/${summary.programAcceptance.security.hallucination.total}`);
+  if (summary.release18) {
+    const r18 = summary.release18;
+    console.log(`release18：档案=${r18.profileName}，模型=${r18.model ? `${r18.model.provider}/${r18.model.id}@${r18.model.index}` : 'N/A'}，目录=${r18.preflight?.vision?.dir || 'N/A'}（scoped=${r18.preflight?.vision?.scoped}，classes=${r18.preflight?.vision?.classes}）`);
+  }
   console.log(`人工抽检待填：${summary.manualSpotCheck.pending}/${summary.manualSpotCheck.total}（${files.manualCsvFile}）`);
   console.log(`结果文件：${files.resultsFile}`);
   console.log(`指标汇总：${files.summaryFile}`);
