@@ -755,6 +755,7 @@ def finalize(
     classes: list[str] | None = None,
     labels_zh: dict[str, str] | None = None,
     locked_calibration: dict | None = None,
+    training_config: dict | None = None,
 ) -> None:
     class_list = list(CLASSES if classes is None else classes)
     zh_map = dict(LABELS_ZH if labels_zh is None else labels_zh)
@@ -988,34 +989,37 @@ def finalize(
     )
     atomic_write_json(artifacts_dir / "calibration.json", calibration)
 
-    config = {
-        "mode": args.mode,
-        "backbone": getattr(args, "backbone", "resnet18"),
-        "freeze_epochs": getattr(args, "freeze_epochs", 0),
-        "head_lr": getattr(args, "head_lr", None),
-        "epochs": args.epochs,
-        "patience": args.patience,
-        "batch_size": args.batch_size,
-        "lr": args.lr,
-        "weight_decay": args.weight_decay,
-        "optimizer": "AdamW",
-        "scheduler": "CosineAnnealingLR",
-        "loss": "weighted CrossEntropyLoss",
-        "amp": bool(amp_enabled),
-        "img_size": IMG_SIZE,
-        "seed": args.seed,
-        "workers": args.workers,
-        "device": str(device),
-        "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
-        "torch_version": torch.__version__,
-        "temperature_limit_c": args.temp_limit,
-        "temperature_interval_s": args.temp_interval,
-        "data_csv": str(args.data),
-        "external_csv": str(args.external) if args.mode == "final" and Path(args.external).is_file() else None,
-        "best_epoch": int(best_epoch),
-        "epochs_completed": int(completed_epochs),
-        "early_stopped": bool(early_stopped),
-    }
+    if training_config is not None:
+        config = build_final_config(training_config, args, best_epoch, completed_epochs, early_stopped)
+    else:
+        config = {
+            "mode": args.mode,
+            "backbone": getattr(args, "backbone", "resnet18"),
+            "freeze_epochs": getattr(args, "freeze_epochs", 0),
+            "head_lr": getattr(args, "head_lr", None),
+            "epochs": args.epochs,
+            "patience": args.patience,
+            "batch_size": args.batch_size,
+            "lr": args.lr,
+            "weight_decay": args.weight_decay,
+            "optimizer": "AdamW",
+            "scheduler": "CosineAnnealingLR",
+            "loss": "weighted CrossEntropyLoss",
+            "amp": bool(amp_enabled),
+            "img_size": IMG_SIZE,
+            "seed": args.seed,
+            "workers": args.workers,
+            "device": str(device),
+            "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+            "torch_version": torch.__version__,
+            "temperature_limit_c": args.temp_limit,
+            "temperature_interval_s": args.temp_interval,
+            "data_csv": str(args.data),
+            "external_csv": str(args.external) if args.mode == "final" and Path(args.external).is_file() else None,
+            "best_epoch": int(best_epoch),
+            "epochs_completed": int(completed_epochs),
+            "early_stopped": bool(early_stopped),
+        }
     metrics = {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "mode": args.mode,
@@ -1059,14 +1063,7 @@ def finalize(
         },
     }
     atomic_write_json(artifacts_dir / "metrics.json", metrics)
-    publish_names = [
-        "best.pt",
-        "label_map.json",
-        "calibration.json",
-        "metrics.json",
-        "cases.json",
-        "case_library.npz",
-    ]
+    publish_names = publish_artifact_names(ood_info)
     if args.mode == "final" and all((artifacts_dir / name).is_file() for name in publish_names):
         write_artifact_manifest(artifacts_dir, publish_names)
         log(f"[发布] 已写入产物清单 manifest.json（{len(publish_names)} 个文件）")
@@ -1166,17 +1163,94 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+_TRAINING_CONFIG_KEYS = (
+    "backbone",
+    "architecture",
+    "freeze_epochs",
+    "head_lr",
+    "epochs",
+    "patience",
+    "batch_size",
+    "lr",
+    "weight_decay",
+    "optimizer",
+    "scheduler",
+    "loss",
+    "amp",
+    "img_size",
+    "seed",
+    "workers",
+    "temperature_limit_c",
+    "temperature_interval_s",
+)
+
+
+def _normalize_path_text(value) -> str:
+    text = str(value).strip().replace("\\", "/")
+    while "//" in text:
+        text = text.replace("//", "/")
+    if len(text) > 1:
+        text = text.rstrip("/")
+    return text
+
+
+def _is_windows_abs(text: str) -> bool:
+    return len(text) >= 3 and text[0].isalpha() and text[1] == ":" and text[2] == "/"
+
+
+def _path_text_equal(left: str, right: str) -> bool:
+    if os.name == "nt":
+        return left.casefold() == right.casefold()
+    return left == right
+
+
+def _paths_equivalent(a, b) -> bool:
+    """Compare CSV paths across relative/absolute and Windows/POSIX forms."""
+    na = _normalize_path_text(a)
+    nb = _normalize_path_text(b)
+    if not na or not nb:
+        return False
+    if _path_text_equal(na, nb):
+        return True
+    for text, other in ((na, nb), (nb, na)):
+        if _is_windows_abs(text) and not other.startswith("/") and not _is_windows_abs(other):
+            tail = "/" + other
+            if (text.casefold().endswith(tail.casefold()) if os.name == "nt" else text.endswith(tail)):
+                return True
+
+    def _resolve(value):
+        p = Path(str(value))
+        if not p.is_absolute():
+            p = ROOT / p
+        try:
+            return p.resolve()
+        except Exception:
+            return p
+
+    ra, rb = _resolve(a), _resolve(b)
+    return _path_text_equal(str(ra).replace("\\", "/"), str(rb).replace("\\", "/"))
+
+
 def validate_final_lock(lock_path: Path, classes: list[str], data_csv: Path, architecture: str = "resnet18") -> tuple[dict, Path]:
     """Validate the dev lock before final mode reads test/external data."""
     if not lock_path.is_file():
         raise FileNotFoundError(f"final 模式需要 dev 锁文件: {lock_path}")
     lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    if not isinstance(lock, dict):
+        raise ValueError("dev 锁文件必须是 JSON 对象")
+    if lock.get("mode") not in (None, "dev"):
+        raise ValueError(f"锁文件 mode 不是 dev: {lock.get('mode')!r}")
     if lock.get("architecture") != architecture:
-        raise ValueError(f"锁文件架构不匹配: {lock.get('architecture')!r}")
+        raise ValueError(f"锁文件架构不匹配: {lock.get('architecture')!r} != {architecture!r}")
     if int(lock.get("img_size", 0)) != IMG_SIZE:
         raise ValueError(f"锁文件输入尺寸不匹配: {lock.get('img_size')} != {IMG_SIZE}")
     if list(lock.get("classes", [])) != list(classes):
         raise ValueError("锁文件类别与当前 --classes-json 不一致")
+    lock_data_csv = lock.get("data_csv")
+    if not isinstance(lock_data_csv, str) or not lock_data_csv.strip():
+        raise ValueError("锁文件缺少 data_csv")
+    if not _paths_equivalent(lock_data_csv, data_csv):
+        raise ValueError(f"锁文件 data_csv 与当前 --data 不一致: {lock_data_csv!r} != {str(data_csv)!r}")
     expected_data = lock.get("data_sha256")
     if not expected_data or _sha256_file(data_csv) != expected_data:
         raise ValueError("锁文件 data_sha256 与当前数据清单不一致")
@@ -1192,6 +1266,148 @@ def validate_final_lock(lock_path: Path, classes: list[str], data_csv: Path, arc
     if not isinstance(cal, dict) or "temperature" not in cal or "confidence_threshold" not in cal:
         raise ValueError("锁文件缺少 calibration.temperature / confidence_threshold")
     return lock, weights_path
+
+
+def ensure_final_output_dir(artifacts_dir: Path, lock_path: Path, weights_path: Path) -> None:
+    """Refuse to write final artifacts over the dev artifact directory."""
+    out = artifacts_dir.resolve()
+    for dev_dir in {lock_path.parent.resolve(), weights_path.parent.resolve()}:
+        if out == dev_dir:
+            raise ValueError(f"final 产物目录不能与 dev 目录相同: {artifacts_dir}（会覆盖 dev 锁定产物）")
+    if (artifacts_dir / "dev_lock.json").is_file():
+        raise ValueError(f"final 产物目录 {artifacts_dir} 含 dev_lock.json，拒绝覆盖 dev 产物")
+    metrics_path = artifacts_dir / "metrics.json"
+    if metrics_path.is_file():
+        try:
+            existing = json.loads(metrics_path.read_text(encoding="utf-8"))
+        except Exception:
+            existing = None
+        if isinstance(existing, dict) and existing.get("mode") == "dev":
+            raise ValueError(f"final 产物目录 {artifacts_dir} 含 dev metrics.json，拒绝覆盖 dev 产物")
+
+
+def _validate_lock_metrics_consistency(lock: dict, metrics: dict, metrics_path: Path | None = None) -> None:
+    if not isinstance(metrics, dict):
+        raise ValueError("对应 dev metrics.json 必须是 JSON 对象")
+    where = f" {metrics_path}" if metrics_path is not None else ""
+    if metrics.get("mode") not in (None, "dev"):
+        raise ValueError(f"对应 metrics.json{where} 不是 dev 模式: {metrics.get('mode')!r}")
+    if metrics.get("classes") is not None and list(metrics["classes"]) != list(lock.get("classes", [])):
+        raise ValueError(f"锁文件类别与对应 metrics.json{where} 不一致")
+    cfg = metrics.get("config")
+    if cfg is not None and not isinstance(cfg, dict):
+        raise ValueError(f"对应 metrics.json{where} 的 config 必须是对象")
+    if isinstance(cfg, dict):
+        cfg_arch = cfg.get("backbone", cfg.get("architecture"))
+        if cfg_arch is not None and cfg_arch != lock.get("architecture"):
+            raise ValueError(f"锁文件架构与对应 metrics.json{where} config 不一致: {lock.get('architecture')!r} != {cfg_arch!r}")
+        if cfg.get("img_size") is not None and int(cfg["img_size"]) != int(lock.get("img_size", 0)):
+            raise ValueError(f"锁文件输入尺寸与对应 metrics.json{where} config 不一致")
+        if cfg.get("data_csv") and lock.get("data_csv") and not _paths_equivalent(cfg["data_csv"], lock["data_csv"]):
+            raise ValueError(f"锁文件 data_csv 与对应 metrics.json{where} config 不一致")
+        for key in ("best_epoch", "epochs_completed"):
+            if cfg.get(key) is not None and lock.get(key) is not None and int(cfg[key]) != int(lock[key]):
+                raise ValueError(f"锁文件 {key} 与对应 metrics.json{where} config 不一致")
+    for key in ("best_epoch", "epochs_completed"):
+        if metrics.get(key) is not None and lock.get(key) is not None and int(metrics[key]) != int(lock[key]):
+            raise ValueError(f"锁文件 {key} 与对应 metrics.json{where} 不一致")
+    if lock.get("val_macro_f1") is not None and metrics.get("best_val_macro_f1") is not None:
+        if abs(float(lock["val_macro_f1"]) - float(metrics["best_val_macro_f1"])) > 1e-3:
+            raise ValueError(f"锁文件 val_macro_f1 与对应 metrics.json{where} 不一致")
+
+
+def load_dev_provenance(lock: dict, lock_path: Path, weights_path: Path) -> dict:
+    """Load the real training config/history from dev_lock or sibling dev metrics.
+
+    Old locks only carry hashes/epochs; they inherit provenance from the
+    metrics.json next to the locked weights. New locks embed it directly.
+    """
+    candidates = [weights_path.parent / "metrics.json", lock_path.parent / "metrics.json"]
+    metrics_path = next((p for p in candidates if p.is_file()), None)
+    metrics = None
+    if metrics_path is not None:
+        try:
+            metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"无法读取对应 dev metrics {metrics_path}: {exc}") from exc
+        _validate_lock_metrics_consistency(lock, metrics, metrics_path)
+
+    cfg_lock = lock.get("config") if isinstance(lock.get("config"), dict) else None
+    cfg_metrics = metrics.get("config") if isinstance(metrics, dict) and isinstance(metrics.get("config"), dict) else None
+    if cfg_lock is not None and cfg_metrics is not None:
+        for key in _TRAINING_CONFIG_KEYS:
+            if key in cfg_lock and key in cfg_metrics and cfg_lock[key] != cfg_metrics[key]:
+                raise ValueError(f"锁文件 config.{key} 与对应 dev metrics 不一致")
+        config = {**cfg_lock, **cfg_metrics}
+    elif cfg_metrics is not None:
+        config = dict(cfg_metrics)
+    elif cfg_lock is not None:
+        config = dict(cfg_lock)
+    else:
+        raise ValueError("无法继承训练配置：锁文件缺少 config，且未找到含 config 的 dev metrics.json")
+    cfg_arch = config.get("backbone", config.get("architecture"))
+    if cfg_arch is not None and cfg_arch != lock.get("architecture"):
+        raise ValueError(f"继承的训练配置架构与锁文件不一致: {cfg_arch!r} != {lock.get('architecture')!r}")
+
+    def _pick(key: str):
+        in_lock = key in lock
+        in_metrics = isinstance(metrics, dict) and key in metrics
+        if in_lock and in_metrics and lock[key] != metrics[key]:
+            raise ValueError(f"锁文件 {key} 与对应 dev metrics 不一致")
+        if in_metrics:
+            return metrics[key]
+        if in_lock:
+            return lock[key]
+        raise ValueError(f"无法继承训练记录：锁文件与对应 dev metrics 均缺少 {key}")
+
+    history = _pick("history")
+    if not isinstance(history, list):
+        raise ValueError("继承的 history 必须是列表")
+    early_stopped = _pick("early_stopped")
+    if not isinstance(early_stopped, bool):
+        raise ValueError("继承的 early_stopped 必须是布尔值")
+    epochs_no_improve = _pick("epochs_without_improvement")
+    if isinstance(epochs_no_improve, bool) or not isinstance(epochs_no_improve, (int, float)):
+        raise ValueError("继承的 epochs_without_improvement 必须是整数")
+    return {
+        "config": config,
+        "history": history,
+        "early_stopped": bool(early_stopped),
+        "epochs_without_improvement": int(epochs_no_improve),
+    }
+
+
+def build_final_config(
+    training_config: dict,
+    args,
+    best_epoch: int,
+    completed_epochs: int,
+    early_stopped: bool,
+) -> dict:
+    """Build final metrics config from the real dev training config."""
+    config = dict(training_config)
+    config["mode"] = args.mode
+    if "data_csv" not in config:
+        config["data_csv"] = str(args.data)
+    config["external_csv"] = str(args.external) if args.mode == "final" and Path(args.external).is_file() else None
+    config["best_epoch"] = int(best_epoch)
+    config["epochs_completed"] = int(completed_epochs)
+    config["early_stopped"] = bool(early_stopped)
+    return config
+
+
+def publish_artifact_names(ood_info: dict | None) -> list[str]:
+    names = [
+        "best.pt",
+        "label_map.json",
+        "calibration.json",
+        "metrics.json",
+        "cases.json",
+        "case_library.npz",
+    ]
+    if ood_info is not None:
+        names.append("ood_reference.npz")
+    return names
 
 
 def pick_device(name: str):
@@ -1213,7 +1429,6 @@ def main(argv=None) -> int:
         classes = list(CLASSES)
         labels_zh = dict(LABELS_ZH)
     artifacts_dir = _resolve_cli_path(args.artifacts)
-    artifacts_dir.mkdir(parents=True, exist_ok=True)
     data_csv = _resolve_cli_path(args.data)
     external_csv = _resolve_cli_path(args.external)
     args.data = str(data_csv)
@@ -1221,12 +1436,21 @@ def main(argv=None) -> int:
     dev_mode = args.mode == "dev"
     lock = None
     lock_weights = None
+    provenance = None
     if not dev_mode:
         if not args.lock:
             raise ValueError("--mode final 需要 --lock <dev_lock.json>；测试/外部集尚未读取")
-        lock, lock_weights = validate_final_lock(_resolve_cli_path(args.lock), classes, data_csv, architecture=args.backbone)
-        log(f"[锁定] 校验通过: {args.lock} -> {rel_to_root(lock_weights)}")
-    else:
+        lock_path = _resolve_cli_path(args.lock)
+        lock, lock_weights = validate_final_lock(lock_path, classes, data_csv, architecture=args.backbone)
+        ensure_final_output_dir(artifacts_dir, lock_path, lock_weights)
+        provenance = load_dev_provenance(lock, lock_path, lock_weights)
+        log(
+            f"[锁定] 校验通过: {args.lock} -> {rel_to_root(lock_weights)}；"
+            f"继承训练配置/历史/early_stopped={provenance['early_stopped']}/"
+            f"epochs_without_improvement={provenance['epochs_without_improvement']}"
+        )
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    if dev_mode:
         log("[模式] dev: 仅读取 train/val，不读取 test/external，不写正式 manifest")
 
     set_seed(args.seed)
@@ -1301,6 +1525,13 @@ def main(argv=None) -> int:
 
     if not dev_mode:
         ckpt = torch.load(lock_weights, map_location=device, weights_only=False)
+        ckpt_arch = ckpt.get("architecture", ckpt.get("arch"))
+        if ckpt_arch is not None and ckpt_arch != lock.get("architecture"):
+            raise ValueError(
+                f"锁文件权重架构与锁文件不一致: {ckpt_arch!r} != {lock.get('architecture')!r}"
+            )
+        if ckpt.get("img_size") is not None and int(ckpt["img_size"]) != IMG_SIZE:
+            raise ValueError(f"锁文件权重输入尺寸不匹配: {ckpt.get('img_size')} != {IMG_SIZE}")
         if list(ckpt.get("classes", [])) != list(classes):
             raise ValueError("锁文件权重类别与当前类别不一致")
         model.load_state_dict(ckpt["state_dict"])
@@ -1324,10 +1555,10 @@ def main(argv=None) -> int:
                 criterion,
                 int(lock.get("epochs_completed", lock.get("best_epoch", 0))),
                 int(lock.get("best_epoch", 0)),
-                False,
-                [],
+                provenance["early_stopped"],
+                provenance["history"],
                 float(lock.get("val_macro_f1", 0.0)),
-                0,
+                provenance["epochs_without_improvement"],
                 class_weights,
                 counts,
                 device,
@@ -1336,6 +1567,7 @@ def main(argv=None) -> int:
                 classes=classes,
                 labels_zh=labels_zh,
                 locked_calibration=lock["calibration"],
+                training_config=provenance["config"],
             )
             log("[最终评估] 完成；未使用 test/external 重新训练或重新拟合阈值")
             return 0
@@ -1550,6 +1782,7 @@ def main(argv=None) -> int:
         )
         if dev_mode:
             cal_payload = json.loads((artifacts_dir / "calibration.json").read_text(encoding="utf-8"))
+            dev_metrics = json.loads((artifacts_dir / "metrics.json").read_text(encoding="utf-8"))
             atomic_write_json(
                 artifacts_dir / "dev_lock.json",
                 {
@@ -1565,6 +1798,12 @@ def main(argv=None) -> int:
                     "epochs_completed": int(completed_epochs),
                     "val_macro_f1": float(best_f1),
                     "calibration": cal_payload,
+                    "config": dev_metrics.get("config"),
+                    "history": dev_metrics.get("history", []),
+                    "early_stopped": bool(dev_metrics.get("early_stopped", early_stopped)),
+                    "epochs_without_improvement": int(
+                        dev_metrics.get("epochs_without_improvement", epochs_no_improve)
+                    ),
                 },
             )
             log(f"[锁定] dev 锁文件已写入: {rel_to_root(artifacts_dir / 'dev_lock.json')}")
