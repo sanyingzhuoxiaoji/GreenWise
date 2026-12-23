@@ -1,7 +1,9 @@
 import {test,expect} from 'bun:test';
+import {mkdirSync,writeFileSync,utimesSync,existsSync,rmSync} from 'node:fs';
+import {join} from 'node:path';
 import {redact,calendar} from './exports.js';
 import {readCompletion} from './chat.js';
-import {imageFile} from './vision.js';
+import {imageFile,cleanupOwnedImages} from './vision.js';
 
 test('记录只保留问题，不保存身份信息、照片编码和密钥',()=>{
   const s=redact('杨浦区浇水 13812345678 110101200001010001 user@example.org API Key: sk-test123 data:image/jpeg;base64,abcd');
@@ -10,6 +12,26 @@ test('记录只保留问题，不保存身份信息、照片编码和密钥',()=
 });
 test('图片请求不能访问任意本机目录或密钥',()=>{
   for(const path of ['../.local/tongji.key','..\\key.jpg','%2fetc.jpg','example.png'])expect(imageFile(path)).toBeNull();
+});
+test('评估服务清理只删除自己目录中的过期临时图片',()=>{
+  const root='.cache/cleanup-isolation-test';
+  const normal=join(root,'normal');
+  const evalDir=join(root,'eval');
+  rmSync(root,{recursive:true,force:true});
+  try{
+    mkdirSync(normal,{recursive:true});
+    mkdirSync(evalDir,{recursive:true});
+    const old=new Date(Date.now()-8*86400000);
+    writeFileSync(join(normal,'saved.jpg'),'normal-saved');
+    writeFileSync(join(evalDir,'temp.jpg'),'eval-temp');
+    utimesSync(join(normal,'saved.jpg'),old,old);
+    utimesSync(join(evalDir,'temp.jpg'),old,old);
+    cleanupOwnedImages(evalDir,new Set());
+    expect(existsSync(join(normal,'saved.jpg'))).toBe(true);
+    expect(existsSync(join(evalDir,'temp.jpg'))).toBe(false);
+  }finally{
+    rmSync(root,{recursive:true,force:true});
+  }
 });
 test('并行工具流的参数分片不能串入其他调用，截断响应不能当成已完成',async()=>{
   const frames=[

@@ -76,7 +76,13 @@ def _model_split_defaults(model_dir: Path) -> tuple[Path, Path | None]:
         codes = [str(item["code"]) for item in payload.get("classes", []) if isinstance(item, dict) and item.get("code")]
     except (OSError, ValueError, TypeError):
         pass
-    if any("__" in code for code in codes) and FULL_SPLIT_CSV.is_file() and FULL_CLASSES_JSON.is_file():
+    if any("__" in code for code in codes):
+        missing = [str(path) for path in (FULL_SPLIT_CSV, FULL_CLASSES_JSON) if not path.is_file()]
+        if missing:
+            raise FileNotFoundError(
+                "多作物模型缺少完整数据清单，拒绝静默回退到番茄基线清单："
+                + "、".join(missing)
+            )
         return FULL_SPLIT_CSV, FULL_CLASSES_JSON
     return SPLIT_CSV, None
 
@@ -151,6 +157,7 @@ class Worker:
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env.setdefault("GREENWISE_IMAGE_DIR", ".cache/rejection-images")
         try:
             self.proc = subprocess.Popen(
                 [sys.executable, "-B", "-u", WORKER_SCRIPT],
@@ -410,8 +417,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.per_class < 1:
         parser.error("--per-class 必须为正整数")
 
-    model_dir = _active_model_dir()
-    default_split, default_classes = _model_split_defaults(model_dir)
+    try:
+        model_dir = _active_model_dir()
+        default_split, default_classes = _model_split_defaults(model_dir)
+    except (OSError, ValueError) as exc:
+        print(f"选择评估数据清单失败：{exc}", file=sys.stderr)
+        return 1
     split_csv = Path(args.split_csv) if args.split_csv else default_split
     if not split_csv.is_absolute():
         split_csv = ROOT / split_csv

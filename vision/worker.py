@@ -31,7 +31,9 @@ REQUIRED_ARTIFACTS = (
 
 
 def _artifacts_complete(path: Path) -> bool:
-    return all((path / name).is_file() for name in REQUIRED_ARTIFACTS)
+    if not all((path / name).is_file() for name in REQUIRED_ARTIFACTS):
+        return False
+    return verify_artifact_manifest(path, required=(path.name == "vision_multi"))
 
 warnings.filterwarnings("ignore")
 
@@ -40,6 +42,7 @@ from vision.common import (  # noqa: E402
     IMAGES_DIR,
     IMAGENET_LEAF_COMPATIBLE,
     LABELS_ZH,
+    image_rel_path,
     GradCAM,
     assess_quality,
     atomic_save_image,
@@ -57,6 +60,7 @@ from vision.common import (  # noqa: E402
     resolve_project_path,
     safe_image_name,
     softmax_np,
+    verify_artifact_manifest,
 )
 
 import numpy as np  # noqa: E402
@@ -377,7 +381,7 @@ class VisionEngine:
             "top3": top3,
             "distribution": distribution,
             "crop": crop_info,
-            "heatmap": f"artifacts/images/{name}",
+            "heatmap": image_rel_path(name),
             "threshold": round(self.threshold, 3),
             "quality": {"pass": quality["pass"], "reason": quality["reason"]},
         }
@@ -418,7 +422,7 @@ class VisionEngine:
                 {
                     "label": self.case_labels[idx],
                     "score": round(score, 4),
-                    "image": f"artifacts/images/{name}",
+                    "image": image_rel_path(name),
                 }
             )
         if not matches:

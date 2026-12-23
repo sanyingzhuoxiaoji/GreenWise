@@ -1,10 +1,9 @@
-import {mkdirSync,readdirSync,statSync,unlinkSync} from 'node:fs';
-import {join} from 'node:path';
+import {mkdirSync} from 'node:fs';
 import {ChatError} from './chat.js';
 import {readKey,saveKey} from './keys.js';
 import {openMemory} from './memory.js';
 import {runAgent} from './agent.js';
-import {imageFile,visionReady,visionMeta} from './vision.js';
+import {imageFile,imagesDirectory,cleanupOwnedImages,visionReady,visionMeta} from './vision.js';
 import {calendar,journal,report} from './exports.js';
 
 process.chdir(import.meta.dir);
@@ -16,7 +15,8 @@ const store=openMemory(`${folder}/plants.sqlite`);
 const audit=journal(`${folder}/events.sqlite`);
 function cleanupImages(){
   try{
-    const dir=join(import.meta.dir,'artifacts','images');
+    const dir=imagesDirectory();
+    mkdirSync(dir,{recursive:true});
     const keep=new Set();
     for(const plant of store.list()){
       for(const visit of store.report(plant.id).visits||[]){
@@ -26,16 +26,13 @@ function cleanupImages(){
         }
       }
     }
-    const now=Date.now();
-    for(const name of readdirSync(dir)){
-      if(keep.has(name))continue;
-      const file=join(dir,name);
-      try{if(now-statSync(file).mtimeMs>7*86400000)unlinkSync(file)}catch{}
-    }
+    cleanupOwnedImages(dir,keep);
   }catch{}
 }
 cleanupImages();
 setInterval(cleanupImages,6*3600000);
+// Each mode has its own image directory and database, so neither cleanup can
+// delete the other service's saved photos or heatmaps.
 const models=[
   {provider:'tongji',id:'DeepSeek-V4.1-Flash',url:'https://agi.tongji.edu.cn/v1/chat/completions',thinking:['auto','off','low','high','max']},
   {provider:'zhipu-coding',id:'glm-5.4',url:'https://open.bigmodel.cn/api/coding/paas/v4/chat/completions',thinking:['auto','low','high','max']}

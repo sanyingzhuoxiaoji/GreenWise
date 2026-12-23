@@ -48,6 +48,7 @@ from vision.common import (  # noqa: E402
     atomic_save_image,
     atomic_torch_save,
     atomic_write_json,
+    write_artifact_manifest,
     build_imagenet_backbone,
     build_model,
     calibrate_threshold,
@@ -1014,6 +1015,17 @@ def finalize(
         },
     }
     atomic_write_json(artifacts_dir / "metrics.json", metrics)
+    publish_names = [
+        "best.pt",
+        "label_map.json",
+        "calibration.json",
+        "metrics.json",
+        "cases.json",
+        "case_library.npz",
+    ]
+    if all((artifacts_dir / name).is_file() for name in publish_names):
+        write_artifact_manifest(artifacts_dir, publish_names)
+        log(f"[发布] 已写入产物清单 manifest.json（{len(publish_names)} 个文件）")
     log(f"[完成] 最佳轮次={best_epoch}, val_macro_f1={best_f1:.4f}, 产物目录={artifacts_dir}")
 
 

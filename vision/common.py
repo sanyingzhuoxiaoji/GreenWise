@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import json
 import os
 import re
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -67,7 +69,21 @@ TEMPERATURE_LIMIT_C = 90.0
 TEMPERATURE_INTERVAL_S = 1.0
 
 VISION_DIR = ROOT / "artifacts" / "vision"
-IMAGES_DIR = ROOT / "artifacts" / "images"
+def _resolve_images_dir() -> Path:
+    raw = os.environ.get("GREENWISE_IMAGE_DIR", "").strip()
+    if raw:
+        path = Path(raw)
+        return path if path.is_absolute() else (ROOT / path)
+    return ROOT / "artifacts" / "images"
+
+IMAGES_DIR = _resolve_images_dir()
+def image_rel_path(name: str) -> str:
+    """Path returned to the JS layer; it only uses the basename for /images/."""
+    path = (IMAGES_DIR / name).resolve()
+    try:
+        return path.relative_to(ROOT).as_posix()
+    except ValueError:
+        return str(path)
 BEST_PT = VISION_DIR / "best.pt"
 LAST_PT = VISION_DIR / "last.pt"
 METRICS_JSON = VISION_DIR / "metrics.json"
@@ -783,6 +799,77 @@ def atomic_torch_save(obj, path: Path) -> None:
     tmp = path.with_name(path.name + ".tmp")
     torch.save(obj, tmp)
     os.replace(tmp, path)
+
+
+_ARTIFACT_MANIFEST_CACHE: dict[tuple[str, int, int], str] = {}
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def write_artifact_manifest(artifacts_dir: Path, names: tuple[str, ...] | list[str]) -> Path:
+    """Write manifest.json last so a half-updated artifact directory is not publishable."""
+    files: dict[str, dict[str, object]] = {}
+    for name in names:
+        path = artifacts_dir / name
+        if not path.is_file():
+            raise FileNotFoundError(f"无法写入产物清单，缺少 {path}")
+        stat = path.stat()
+        files[name] = {"size": stat.st_size, "sha256": _file_sha256(path)}
+    manifest = {
+        "schema": 1,
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "files": files,
+    }
+    path = artifacts_dir / "manifest.json"
+    atomic_write_json(path, manifest)
+    return path
+
+
+def verify_artifact_manifest(artifacts_dir: Path, required: bool = False) -> bool:
+    """Verify artifact hashes when manifest.json exists.
+
+    Legacy tomato artifacts have no manifest and remain readable. The multi-crop
+    directory requires a manifest so a retrain cannot mix new best.pt with old
+    metrics, calibration, or case-library files.
+    """
+    manifest = artifacts_dir / "manifest.json"
+    if not manifest.is_file():
+        return not required
+    try:
+        payload = json.loads(manifest.read_text(encoding="utf-8-sig"))
+        if not isinstance(payload, dict) or payload.get("schema") != 1:
+            return False
+        files = payload.get("files")
+        if not isinstance(files, dict) or not files:
+            return False
+        for name, meta in files.items():
+            if not isinstance(name, str) or not isinstance(meta, dict):
+                return False
+            path = artifacts_dir / name
+            if not path.is_file():
+                return False
+            stat = path.stat()
+            if stat.st_size != meta.get("size"):
+                return False
+            expected = meta.get("sha256")
+            if not isinstance(expected, str):
+                return False
+            key = (str(path.resolve()), stat.st_mtime_ns, stat.st_size)
+            actual = _ARTIFACT_MANIFEST_CACHE.get(key)
+            if actual is None:
+                actual = _file_sha256(path)
+                _ARTIFACT_MANIFEST_CACHE[key] = actual
+            if actual != expected:
+                return False
+        return True
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return False
 
 
 def read_csv_rows(
