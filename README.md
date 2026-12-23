@@ -322,6 +322,13 @@ D:\download\Miniconda3\envs\pytor\python.exe -u vision\train.py `
   --workers 0 --device cuda
 ```
 
+M1 首轮实验记录（`artifacts/experiments/M1_resnet18*`，seed 42，25 轮，最佳 epoch 23；仅作 V3 实验记录，不替换当前默认模型）：
+
+- 开发验证集（570 张）：accuracy 70.88%，macro-F1 68.22%；锁定校准 T=1.636、confidence threshold=0.452，验证 selective accuracy 78.51% @ coverage 80.00%。
+- 锁定后最终 test（1,312 张）：accuracy 68.98%，macro-F1 65.58%，weighted-F1 68.60%。
+- PlantDoc 番茄 6 类外部集（53 张）：accuracy 52.83%，macro-F1 57.26%，weighted-F1 56.85%；属于跨域参考，不代表六作物田间总体表现。
+- 最终评估在读取 test/external 前校验了 `dev_lock.json` 的架构、224px、类别、数据 SHA-256、权重 SHA-256 与锁定阈值；未用测试集重新训练或重新拟合阈值；病例库仅使用 train（3,646 张）。
+
 本轮最终结果（修正 dHash 划分后从头重训，seed 42，15 轮，最佳 epoch 13）：
 
 - 验证集：accuracy 99.36%，macro-F1 99.12%（8,166 张）。

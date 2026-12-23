@@ -1270,7 +1270,7 @@ def main(argv=None) -> int:
                 val_loader,
                 test_items,
                 external_items,
-                train_items + val_items,
+                train_items,
                 train_items,
                 criterion,
                 int(lock.get("epochs_completed", lock.get("best_epoch", 0))),
