@@ -401,8 +401,8 @@ bun --no-env-file evaluation/run.js --release18
 - 默认目标 `ws://127.0.0.1:7383/chat`、模型 `@smol`（索引 0）、思考档位 `low`、`full` 组、并发 1、独立临时档案；`release18-eval.js` 是 `run.js` 导入的验收模块，不单独启动。
 - 输出目录 `eval-output/release18/agent/`：`results.json`、`summary.json`、`summary.md`、`failures.json`、`manual-review.csv`、`preflight.json`、`run.log`（传 `--run-id <id>` 时前五类文件加 `-<id>` 后缀）。
 - **正式结果**（`eval-output/release18/agent/summary.json`）：程序验收 **20/20 通过（100%）**，主任务 15/15、多步 12/12、图片 9/9、注入 3/3、幻觉 2/2，失败 0；工具选择 48/48（100%），工具调用 55 次、错误 0、未知/越界 0；单任务延迟 avg 11.56s / p50 10.13s / p95 25.05s / max 54.06s（单轮 avg 9.62s / p95 16.90s / max 25.78s）；confirm 6 次全部按场景允许。
-- 口径：模型 `omp/@smol`（索引 0，level low），视觉目录 `artifacts/experiments/M2_v31_final`（18 类范围，scoped/complete），隔离档案；6 种作物真实图均判中对应第一候选，范围外苹果 `out_of_scope`，纯色图质检拒绝。人工抽检 20 条全部待填（`manual-review.csv`），未计入通过率，未虚构人工评价。
-- 独立的 AI 复核对照了 24 轮原始回答与工具证据。程序规则全通过不等于回答没有错误：R05 对健康候选表述过强，R13 的通风界线缺少依据，R14 对上一轮来源作了错误更正。详见 `eval-output/release18/review/summary.md`。
+- 口径：模型 `omp/@smol`（索引 0，level low），视觉目录 `artifacts/experiments/M2_v31_final`（18 类范围，scoped/complete），隔离档案；6 种作物真实图均判中对应第一候选，范围外苹果 `out_of_scope`，纯色图质检拒绝。
+- **人工复核已完成（与程序验收分开）**：本人对照 20 题、24 轮原始回答与工具证据逐题复核，结论为 **17 题符合、3 题需修正**——R05 表述需改（把健康候选说成“未见病害候选信号”超出分类证据）、R13 依据不足（通风界线缺少本轮依据）、R14 事实错误（对上一轮资料来源作了错误更正）。程序验收 20/20 通过不等于回答无误；人工结论记录在 `eval-output/release18/agent/manual-review.csv` 的 `manualVerdict` 列与 `eval-output/release18/review/review.csv`（逐题复核及工具证据），不计入自动通过率。
 
 **通用 25 条任务与三组对照**（可选，用于通用回归）：
 
@@ -471,8 +471,9 @@ python -B evaluation\release_vision.py --vision-dir artifacts/experiments/M2_v31
 
 `eval-output/release18/` 下的三组材料可按以下顺序复核：
 - `vision/summary.md`：按数据来源和作物选择方式汇总；`images.csv`、`images.jsonl` 保存 1,429 张图片的逐图结果。
-- `agent/results.json`：20 个任务的输入、回答、确认、工具记录及程序判定。`agent/summary.md` 汇总规则得分和时延，`manual-review.csv` 是评估器生成的空白人工评分表。
-- `review/tool-trace.csv`：55 次工具调用的脱敏日志样例。`review/review.csv` 给出逐题 AI 复核及证据，最后两列留给本人核对，不计入自动验收。重跑后要重新核对对应回答，不沿用旧结论。
+- `agent/results.json`：20 个任务的输入、回答、确认、工具记录及程序判定。`agent/summary.md` 汇总自动规则得分、时延与人工复核结论，并明确区分程序验收与人工评价。
+- `agent/manual-review.csv`：评估器生成的 20 题人工评分表，`manualVerdict` 列已由本人填写复核结论（17 符合、R05 表述需改、R13 依据不足、R14 事实错误）；`manualNotes` 留空，详细判断见 `review/review.csv`。
+- `review/tool-trace.csv`：55 次工具调用的脱敏日志样例。`review/review.csv` 给出本人对 20 题 24 轮的逐题复核结论与工具证据，与自动规则结果分列，不计入自动验收。重跑后要重新核对对应回答，不沿用旧结论。
 
 ---
 
@@ -506,7 +507,7 @@ python -B evaluation\release_vision.py --vision-dir artifacts/experiments/M2_v31
 8. **环境风险规则**：`risk_assess` 是按排水/高湿/温度阈值计算的固定规则，不是气象灾害预警，也不是发病概率模型。
 9. **写入确认与通知**：写入类工具需用户在前端确认；复查计划只在网页显示到期任务/导出 ICS，不发送短信、邮件或系统推送。
 10. **单机单用户**：SQLite 与图片保存在本机，没有账号体系、并发用户隔离或云端同步；多浏览器窗口共享 `.local/` 数据（`--demo` 除外）。
-11. **评估口径**：正式 release18 20 条智能体任务（另有 25 条通用回归任务）与自动化规则是小规模课程评估，部分质量维度需人工抽检；延迟受网络、模型服务与思考档位影响；验证集同时用于早停选模与校准，校准结果不是独立泛化证明；模型输出具有非确定性。
+11. **评估口径**：正式 release18 20 条智能体任务（另有 25 条通用回归任务）与自动化规则是小规模课程评估；20 题 24 轮人工复核已完成（17 符合、3 题需修正），自动规则通过与人工评价分开记录，程序通过不代表回答无误；延迟受网络、模型服务与思考档位影响；验证集同时用于早停选模与校准，校准结果不是独立泛化证明；模型输出具有非确定性。
 12. **Windows 与离线**：`vision.js` 默认探测本机 conda 路径，其他机器请设置 `GREENWISE_PYTHON`；课程材料包已含唯一 EfficientNet-B0 权重，离线运行仍需准备 Python 依赖；完整复现数据时需 `.cache/pylib` 的 pyarrow、`.cache/bge-small-zh`（缺失 BGE 自动回退）与约 2.7 GB PlantWild zip。
 13. **许可约束**：PlantWild v1 为 **CC BY-NC-ND 4.0**，仅用于非商业课程学习；作业包按演示需要收录少量原图（8 张演示图、18 类 2,792 张可检索病例图、7 张 release18 test 图）并保留来源署名，其余原图不随包分发；PlantVillage 上游 **CC-BY-SA-3.0**、PlantDoc **CC-BY-4.0**、Wikimedia 负例逐图许可须保留署名与链接。
 
