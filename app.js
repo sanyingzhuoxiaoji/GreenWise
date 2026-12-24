@@ -29,6 +29,7 @@ const menuBtn = $('#menu'), backdrop = $('#backdrop'), contextChip = $('#context
 const newPlantBtn = $('#newPlant'), libExamples = $('#libExamples');
 const photoInput = $('#photo'), attachBtn = $('#attach');
 const cropPick = $('#cropPick'), cropSel = $('#crop');
+const historyListEl = $('#historyList'), historyNewBtn = $('#historyNew');
 
 let socket = null, connected = false, ready = false, busy = false, saving = false, demo = false;
 let current = null;
@@ -40,6 +41,78 @@ let turn = null;
 let count = 0, started = 0, timingEl = null;
 const toolCards = new Map();
 const confirmIds = new Set();
+
+/* ---------- history state ---------- */
+const PREF_KEY = 'greenwise.lastSession';
+const drafts = new Map();
+let historyEnabled = false;
+let activeConversationId = null;
+let conversations = [];
+let historyLoading = false;
+let pendingHistory = null;
+let historyReqSeq = 0;
+let bootModelSettled = false, bootPlantSettled = false, bootHistoryStarted = false;
+let prefs = loadPrefs();
+
+function loadPrefs() {
+  const empty = { models: {}, plants: {}, convs: {} };
+  try {
+    const raw = localStorage.getItem(PREF_KEY);
+    const obj = raw ? JSON.parse(raw) : null;
+    if (!obj || typeof obj !== 'object') return empty;
+    const clean = v => v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+    return { models: clean(obj.models), plants: clean(obj.plants), convs: clean(obj.convs) };
+  } catch {
+    return empty;
+  }
+}
+function savePrefs() {
+  if (!historyEnabled) return;
+  try { localStorage.setItem(PREF_KEY, JSON.stringify(prefs)); } catch {}
+}
+function modeKey() { return demo ? 'demo' : 'main'; }
+function scopeKey() {
+  return `${modeKey()}:${current?.provider || ''}:${selectedPlantId == null ? 'none' : selectedPlantId}`;
+}
+function savedConversation(key = scopeKey()) {
+  const id = prefs.convs[key];
+  return typeof id === 'string' && id ? id : null;
+}
+function saveDraft() {
+  if (!historyEnabled) return;
+  const key = `${scopeKey()}#${activeConversationId || ''}`;
+  if (input.value || photo) drafts.set(key, { text: input.value, photo });
+  else drafts.delete(key);
+}
+function restoreDraft() {
+  if (!historyEnabled) return;
+  const d = drafts.get(`${scopeKey()}#${activeConversationId || ''}`);
+  input.value = d?.text || '';
+  if (d?.photo) {
+    photo = d.photo;
+    thumb.src = photo;
+    preview.hidden = false;
+  } else {
+    removePhoto();
+  }
+  autoGrow();
+  if (!photo) resetHint();
+}
+function canHistory() {
+  return historyEnabled && ready && connected && !!current && libraryLoaded;
+}
+function invalidateHistory() {
+  pendingHistory = null;
+  historyLoading = false;
+}
+function clearThreadView() {
+  toolCards.clear();
+  confirmIds.clear();
+  turn = null;
+  timingEl = null;
+  thread.replaceChildren();
+  intro.hidden = false;
+}
 
 /* ---------- small helpers ---------- */
 function el(tag, cls, text) {
@@ -197,13 +270,13 @@ function update() {
   statusEl.textContent = connecting ? '连接中' : !connected ? '已断开' : !ready ? '连接中' : busy ? '回答中' : demo ? '体验模式' : current?.configured ? '已配置' : '待配置';
   statusEl.className = ready && (current?.configured || demo) ? (busy ? 'busy' : 'ok') : '';
   keysBtn.hidden = demo;
-  keysBtn.disabled = !ready || busy || saving;
+  keysBtn.disabled = !ready || busy || saving || historyLoading;
   keysBtn.textContent = current?.configured ? '管理密钥' : '设置密钥';
   keysBtn.classList.toggle('configured', !!current?.configured);
-  const locked = !ready || busy || saving;
+  const locked = !ready || busy || saving || historyLoading;
   modelSel.disabled = locked || modelSel.length < 2;
   levelSel.disabled = locked || levelSel.length < 2;
-  go.disabled = !ready || saving || (!busy && !input.value.trim() && !photo);
+  go.disabled = !ready || saving || historyLoading || (!busy && !input.value.trim() && !photo);
   go.textContent = busy ? '■' : '↑';
   go.setAttribute('aria-label', busy ? '停止' : '发送');
   go.classList.toggle('busy', busy);
@@ -211,7 +284,9 @@ function update() {
   photoInput.disabled = locked;
   cropSel.disabled = locked || cropPick.hidden;
   newPlantBtn.disabled = locked;
-  libraryEl.classList.toggle('locked', busy || !ready);
+  if (resetBtn) resetBtn.disabled = historyEnabled && (busy || saving || historyLoading);
+  if (historyNewBtn) historyNewBtn.disabled = !historyEnabled || !ready || !current || busy || saving || historyLoading;
+  libraryEl.classList.toggle('locked', busy || historyLoading || !ready);
 }
 
 /* ---------- drawer ---------- */
@@ -350,7 +425,7 @@ function renderDue() {
     btn.append(el('span', 'due-title', d.title));
     if (d.date) btn.append(el('span', 'due-date', `到期 ${d.date}`));
     btn.onclick = () => {
-      if (busy || !ready) return;
+      if (busy || historyLoading || !ready) return;
       if (d.pid !== null && plants.some(p => p.id === d.pid) && selectedPlantId !== d.pid) {
         selectPlant(d.pid, { keepDrawer: true });
       }
@@ -370,10 +445,13 @@ function applyLibrary(m) {
   visionInfo = m.visionInfo && typeof m.visionInfo === 'object' ? m.visionInfo : null;
   if (selectedPlantId !== null && !plants.some(p => p.id === selectedPlantId)) {
     if (!busy) {
-      dropPlantThreads(selectedPlantId);
-      selectedPlantId = null;
-      thread.replaceChildren();
-      intro.hidden = false;
+      if (historyEnabled) switchPlantScope(null);
+      else {
+        dropPlantThreads(selectedPlantId);
+        selectedPlantId = null;
+        thread.replaceChildren();
+        intro.hidden = false;
+      }
     }
   }
   renderVision();
@@ -382,9 +460,14 @@ function applyLibrary(m) {
   updateContextChip();
   if (!photo) resetHint();
   update();
+  syncBoot();
 }
 function reconcileSelection() {
   if (selectedPlantId !== null && !plants.some(p => p.id === selectedPlantId)) {
+    if (historyEnabled) {
+      switchPlantScope(null);
+      return;
+    }
     dropPlantThreads(selectedPlantId);
     selectedPlantId = null;
     thread.replaceChildren();
@@ -393,20 +476,325 @@ function reconcileSelection() {
     updateContextChip();
   }
 }
+function switchPlantScope(next) {
+  saveDraft();
+  selectedPlantId = next;
+  prefs.plants[modeKey()] = next;
+  savePrefs();
+  renderPlants();
+  updateContextChip();
+  enterCurrentScope();
+}
 function selectPlant(id, opts = {}) {
-  if (busy) return;
+  if (busy || historyLoading) return;
   const next = Number.isInteger(id) && plants.some(p => p.id === id) ? id : null;
   if (next !== selectedPlantId) {
-    threads.set(threadKey(selectedPlantId), [...thread.childNodes]);
-    selectedPlantId = next;
-    thread.replaceChildren(...(threads.get(threadKey(selectedPlantId)) || []));
-    intro.hidden = thread.childNodes.length > 0;
-    renderPlants();
-    updateContextChip();
-    mainEl.scrollTop = mainEl.scrollHeight;
+    if (historyEnabled) {
+      switchPlantScope(next);
+    } else {
+      threads.set(threadKey(selectedPlantId), [...thread.childNodes]);
+      selectedPlantId = next;
+      thread.replaceChildren(...(threads.get(threadKey(selectedPlantId)) || []));
+      intro.hidden = thread.childNodes.length > 0;
+      renderPlants();
+      updateContextChip();
+      mainEl.scrollTop = mainEl.scrollHeight;
+    }
   }
   if (!opts.keepDrawer) closeDrawer();
   update();
+}
+
+/* ---------- history UI & transport ---------- */
+function normalizeConversations(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const c of list) {
+    if (!c || typeof c.id !== 'string' || !c.id) continue;
+    const title = typeof c.title === 'string' && c.title.trim() ? c.title.trim() : '未命名对话';
+    out.push({ id: c.id, title, updatedAt: c.updatedAt });
+  }
+  return out;
+}
+function renderHistory() {
+  if (!historyListEl) return;
+  if (!ready || !current) {
+    historyListEl.replaceChildren(el('div', 'history-empty', '正在读取对话记录…'));
+    return;
+  }
+  if (!historyEnabled) {
+    historyListEl.replaceChildren(el('div', 'history-empty', '当前服务未启用历史记录，请重启新版服务'));
+    return;
+  }
+  if (!conversations.length) {
+    historyListEl.replaceChildren(el('div', 'history-empty', historyLoading ? '正在读取对话记录…' : '暂无历史对话'));
+    return;
+  }
+  const locked = busy || saving || historyLoading || !ready;
+  const frag = document.createDocumentFragment();
+  for (const c of conversations) {
+    const active = c.id === activeConversationId;
+    const row = el('div', 'history-row' + (active ? ' active' : ''));
+    row.dataset.id = c.id;
+    const open = el('button', 'history-open', c.title);
+    open.type = 'button';
+    open.title = c.title;
+    if (active) open.setAttribute('aria-current', 'true');
+    open.disabled = locked;
+    open.onclick = () => openConversation(c.id);
+    const del = el('button', 'history-delete', '删除');
+    del.type = 'button';
+    del.title = `删除对话：${c.title}`;
+    del.disabled = locked;
+    del.onclick = () => deleteConversation(c.id);
+    row.append(open, del);
+    frag.append(row);
+  }
+  historyListEl.replaceChildren(frag);
+}
+function enterCurrentScope() {
+  invalidateHistory();
+  clearThreadView();
+  activeConversationId = savedConversation();
+  conversations = [];
+  renderHistory();
+  restoreDraft();
+  update();
+  if (canHistory()) requestHistory(activeConversationId);
+}
+function requestHistory(conversationId) {
+  if (!canHistory()) { renderHistory(); return; }
+  const requestId = ++historyReqSeq;
+  pendingHistory = {
+    kind: 'history', requestId, scopeKey: scopeKey(),
+    plantId: selectedPlantId, provider: current.provider,
+    conversationId: conversationId ?? null
+  };
+  historyLoading = true;
+  renderHistory();
+  update();
+  if (!sendMsg({ type: 'history', plantId: selectedPlantId, conversationId: conversationId ?? null, requestId })) {
+    pendingHistory = null;
+    historyLoading = false;
+    renderHistory();
+    update();
+  }
+}
+function openConversation(id) {
+  if (!historyEnabled || busy || saving || historyLoading || !ready || !current) return;
+  if (id === activeConversationId) { closeDrawer(); return; }
+  saveDraft();
+  activeConversationId = id;
+  prefs.convs[scopeKey()] = id;
+  savePrefs();
+  clearThreadView();
+  restoreDraft();
+  renderHistory();
+  update();
+  closeDrawer();
+  requestHistory(id);
+}
+function deleteConversation(id) {
+  if (!historyEnabled || busy || saving || historyLoading || !ready || !current) return;
+  const conv = conversations.find(c => c.id === id);
+  const title = conv?.title || '这条对话';
+  if (!window.confirm(`确定删除对话「${title}」吗？删除后无法恢复，档案不会被删除。`)) return;
+  const requestId = ++historyReqSeq;
+  pendingHistory = {
+    kind: 'delete', requestId, deletingId: id, scopeKey: scopeKey(),
+    plantId: selectedPlantId, provider: current.provider
+  };
+  historyLoading = true;
+  renderHistory();
+  update();
+  if (!sendMsg({ type: 'deleteHistory', plantId: selectedPlantId, conversationId: id, requestId })) {
+    pendingHistory = null;
+    historyLoading = false;
+    renderHistory();
+    update();
+  }
+}
+function onHistorySaved(m) {
+  if (!historyEnabled) return;
+  const provider = typeof m.provider === 'string' ? m.provider : '';
+  const plantId = m.plantId ?? null;
+  if (!current || provider !== current.provider || plantId !== selectedPlantId) return;
+  const cid = typeof m.conversationId === 'string' && m.conversationId ? m.conversationId : null;
+  if (cid) {
+    activeConversationId = cid;
+    prefs.convs[scopeKey()] = cid;
+    savePrefs();
+  }
+  conversations = normalizeConversations(m.conversations);
+  renderHistory();
+  update();
+}
+function onHistory(m) {
+  if (!historyEnabled) return;
+  const p = pendingHistory;
+  if (!p || m.requestId !== p.requestId) return;
+  pendingHistory = null;
+  historyLoading = false;
+  const sameScope = p.scopeKey === scopeKey()
+    && p.plantId === selectedPlantId
+    && p.provider === current?.provider
+    && (m.provider ?? '') === p.provider
+    && (m.plantId ?? null) === p.plantId;
+  if (!sameScope) {
+    renderHistory();
+    update();
+    if (canHistory() && !pendingHistory) requestHistory(activeConversationId);
+    return;
+  }
+  conversations = normalizeConversations(m.conversations);
+  if (p.kind === 'delete') {
+    if (p.deletingId === activeConversationId) {
+      drafts.delete(`${scopeKey()}#${p.deletingId}`);
+      activeConversationId = null;
+      delete prefs.convs[scopeKey()];
+      savePrefs();
+      restoreDraft();
+      renderHistory();
+      renderHistoryTurns([]);
+      update();
+      return;
+    }
+    if (activeConversationId) {
+      renderHistory();
+      update();
+      requestHistory(activeConversationId);
+      return;
+    }
+    delete prefs.convs[scopeKey()];
+    savePrefs();
+    renderHistory();
+    renderHistoryTurns([]);
+    update();
+    return;
+  }
+  const cid = typeof m.conversationId === 'string' && m.conversationId ? m.conversationId : null;
+  const requested = p.conversationId ?? null;
+  activeConversationId = cid;
+  if (cid) prefs.convs[scopeKey()] = cid;
+  else delete prefs.convs[scopeKey()];
+  savePrefs();
+  if (cid !== requested) {
+    if (requested) drafts.delete(`${scopeKey()}#${requested}`);
+    restoreDraft();
+  }
+  renderHistory();
+  renderHistoryTurns(Array.isArray(m.turns) ? m.turns : []);
+  update();
+}
+function renderHistoryTurns(turns) {
+  clearThreadView();
+  if (!Array.isArray(turns) || !turns.length) {
+    intro.hidden = false;
+    mainEl.scrollTop = 0;
+    return;
+  }
+  for (const t of turns) {
+    if (!t || typeof t !== 'object') continue;
+    replayTurn(t);
+  }
+  intro.hidden = true;
+  mainEl.scrollTop = mainEl.scrollHeight;
+}
+function replayTurn(t) {
+  const text = typeof t.text === 'string' ? t.text : '';
+  const photoUrl = typeof t.photo === 'string' ? safeUrl(t.photo) : '';
+  count = 0;
+  started = performance.now();
+  toolCards.clear();
+  confirmIds.clear();
+  startTurn(text, photoUrl || null);
+  const events = Array.isArray(t.events) ? t.events : [];
+  for (const ev of events) {
+    if (!ev || typeof ev !== 'object') continue;
+    if (ev.type === 'plan') showPlan(ev.text);
+    else if (ev.type === 'text') appendAnswer(ev.text);
+    else if (ev.type === 'calling') onCalling(ev);
+    else if (ev.type === 'tool') onTool(ev);
+    else if (ev.type === 'confirm') onConfirm(ev, { history: true });
+  }
+  const state = t.status === 'aborted' ? '已停止' : t.status === 'failed' ? '未完成' : '已完成';
+  const ms = Number(t.elapsed);
+  finalizeTurn(state, Number.isFinite(ms) ? ms : null);
+}
+function tryRestoreModel(models) {
+  const saved = prefs.models[modeKey()];
+  if (!saved || typeof saved !== 'object' || typeof saved.provider !== 'string' || typeof saved.id !== 'string') {
+    bootModelSettled = true;
+    return false;
+  }
+  const list = Array.isArray(models) ? models : [];
+  const idx = list.findIndex(m => m && m.provider === saved.provider && m.id === saved.id);
+  if (idx < 0) {
+    bootModelSettled = true;
+    return false;
+  }
+  const curIdx = list.findIndex(m => m && m.current);
+  const cur = list[curIdx];
+  if (idx !== curIdx) {
+    if (!sendMsg({ type: 'change', index: idx })) { bootModelSettled = true; return false; }
+    return true;
+  }
+  const thinking = Array.isArray(cur?.thinking) ? cur.thinking : [];
+  const level = typeof saved.level === 'string' && thinking.includes(saved.level) ? saved.level : null;
+  if (level && level !== cur.thinkingLevel) {
+    if (!sendMsg({ type: 'change', index: idx, level })) { bootModelSettled = true; return false; }
+    return true;
+  }
+  bootModelSettled = true;
+  return false;
+}
+function saveCurrentModel() {
+  if (!historyEnabled || !current) return;
+  prefs.models[modeKey()] = {
+    provider: current.provider,
+    id: current.id,
+    level: levelSel.value || current.thinkingLevel || 'auto'
+  };
+  savePrefs();
+}
+function applySavedPlant() {
+  bootPlantSettled = true;
+  const saved = prefs.plants[modeKey()];
+  const next = Number.isInteger(saved) && plants.some(p => p.id === saved) ? saved : null;
+  if (next !== selectedPlantId) {
+    selectedPlantId = next;
+    renderPlants();
+    updateContextChip();
+  }
+  activeConversationId = savedConversation();
+  conversations = [];
+  renderHistory();
+}
+function syncBoot() {
+  if (!historyEnabled || !ready || !connected || !current) return;
+  if (!bootModelSettled || !libraryLoaded) return;
+  if (!bootPlantSettled) applySavedPlant();
+  if (!bootHistoryStarted) {
+    bootHistoryStarted = true;
+    requestHistory(activeConversationId);
+  }
+}
+function newConversation() {
+  if (!historyEnabled) { resetConnection(); return; }
+  if (busy || saving || historyLoading) return;
+  if (!connected || !ready || !current) { resetConnection(); return; }
+  saveDraft();
+  invalidateHistory();
+  activeConversationId = null;
+  delete prefs.convs[scopeKey()];
+  savePrefs();
+  drafts.delete(`${scopeKey()}#`);
+  clearThreadView();
+  restoreDraft();
+  renderHistory();
+  update();
+  closeDrawer();
+  if (canHistory()) requestHistory(null);
 }
 
 /* ---------- prompt helpers ---------- */
@@ -824,12 +1212,16 @@ function renderQuality(body, data) {
   row.append(el('span', '', reason));
   body.append(row);
 }
-function onConfirm(m) {
+function onConfirm(m, opts = {}) {
   if (!turn) return;
-  if (m.id === undefined || m.id === null) return;
-  const key = String(m.id);
-  if (confirmIds.has(key)) return;
-  confirmIds.add(key);
+  const history = !!(opts && opts.history === true);
+  if (m.id === undefined || m.id === null) {
+    if (!history) return;
+  } else {
+    const key = String(m.id);
+    if (confirmIds.has(key)) return;
+    confirmIds.add(key);
+  }
 
   const card = el('div', 'confirm-card');
   const head = el('div', 'confirm-head');
@@ -848,6 +1240,15 @@ function onConfirm(m) {
   const state = el('span', 'confirm-state', '等待确认');
   actions.append(ok, no, state);
   card.append(actions);
+  if (history) {
+    const allow = m.allow === true;
+    ok.disabled = no.disabled = true;
+    card.classList.add(allow ? 'allowed' : 'denied');
+    state.textContent = allow ? '已确认' : '已取消';
+    turn.body.append(card);
+    turn.answerEl = null;
+    return;
+  }
   const decide = allow => {
     if (ok.disabled) return;
     ok.disabled = no.disabled = true;
@@ -862,7 +1263,7 @@ function onConfirm(m) {
 }
 
 /* ---------- finish ---------- */
-function finish(state) {
+function finalizeTurn(state, elapsedMs) {
   for (const item of toolCards.values()) {
     item.card.classList.add('failed');
     item.state.textContent = '未完成';
@@ -883,10 +1284,17 @@ function finish(state) {
       turn.abortedNote = true;
       appendNotice('已停止生成。', 'muted');
     }
+    if (state === '未完成' && !hasError) appendNotice('请求未完成，请稍后重试。', 'error');
   }
-  busy = false;
-  if (timingEl) timingEl.textContent = `${state} · ${count} 次工具调用 · ${((performance.now() - started) / 1000).toFixed(2)} 秒`;
+  if (timingEl) {
+    const ms = elapsedMs != null ? elapsedMs : performance.now() - started;
+    timingEl.textContent = `${state} · ${count} 次工具调用 · ${(ms / 1000).toFixed(2)} 秒`;
+  }
   turn = null;
+}
+function finish(state) {
+  finalizeTurn(state);
+  busy = false;
   reconcileSelection();
   update();
   scrollEnd();
@@ -903,16 +1311,30 @@ function settings(models) {
     saving = false;
     if (keybox.open) keybox.close();
     threads.clear();
-    selectedPlantId = null;
     toolCards.clear();
     confirmIds.clear();
     turn = null;
     thread.replaceChildren();
     intro.hidden = false;
+    if (historyEnabled) {
+      const oldScope = scopeKey();
+      delete prefs.convs[oldScope];
+      prefs.plants[modeKey()] = null;
+      savePrefs();
+      drafts.clear();
+      activeConversationId = null;
+      conversations = [];
+      invalidateHistory();
+      bootPlantSettled = true;
+      bootHistoryStarted = false;
+      bootModelSettled = true;
+      renderHistory();
+    }
+    selectedPlantId = null;
     updateContextChip();
     renderPlants();
     setHint(current.configured ? '已保存到本机，首次发送时验证密钥。' : '已删除本机密钥。');
-  } else if (prevProvider && prevProvider !== current.provider && !busy) {
+  } else if (!historyEnabled && prevProvider && prevProvider !== current.provider && !busy) {
     threads.set(threadKey(selectedPlantId, prevProvider), [...thread.childNodes]);
     thread.replaceChildren(...(threads.get(threadKey(selectedPlantId, current.provider)) || []));
     intro.hidden = thread.childNodes.length > 0;
@@ -938,12 +1360,35 @@ function settings(models) {
 function handleMessage(m) {
   if (!m || typeof m !== 'object') return;
   if (m.type === 'ready') {
+    const prevProvider = current?.provider;
+    if (historyEnabled && bootPlantSettled && !saving) saveDraft();
     demo = m.demo === true;
     document.body.classList.toggle('demo', demo);
     demoNote.hidden = !demo;
+    historyEnabled = m.historyEnabled === true;
     settings(m.models);
+    if (!historyEnabled) {
+      bootModelSettled = true;
+      bootPlantSettled = true;
+      bootHistoryStarted = true;
+      ready = true;
+      renderHistory();
+      if (!photo) resetHint();
+      update();
+      return;
+    }
+    if (!bootModelSettled && tryRestoreModel(m.models)) {
+      ready = false;
+      renderHistory();
+      update();
+      return;
+    }
+    saveCurrentModel();
     ready = true;
     if (!photo) resetHint();
+    if (bootPlantSettled && prevProvider && prevProvider !== current?.provider) enterCurrentScope();
+    syncBoot();
+    if (!bootHistoryStarted) renderHistory();
     update();
     return;
   }
@@ -951,10 +1396,25 @@ function handleMessage(m) {
     applyLibrary(m);
     return;
   }
+  if (m.type === 'history') {
+    onHistory(m);
+    return;
+  }
+  if (m.type === 'historySaved') {
+    onHistorySaved(m);
+    return;
+  }
   if (m.type === 'error' && saving) {
     saving = false;
     keyError.textContent = m.text || '密钥保存失败，请重试。';
     update();
+    return;
+  }
+  if (m.type === 'error' && historyLoading && !busy) {
+    invalidateHistory();
+    renderHistory();
+    update();
+    setHint(m.text || '对话记录读取失败，请稍后重试。', 'error');
     return;
   }
   if (!busy) {
@@ -978,6 +1438,12 @@ function handleMessage(m) {
   scrollEnd();
 }
 function connect() {
+  bootModelSettled = false;
+  bootPlantSettled = false;
+  bootHistoryStarted = false;
+  libraryLoaded = false;
+  historyEnabled = false;
+  invalidateHistory();
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const ws = (socket = new WebSocket(`${proto}://${location.host}/chat`));
   update();
@@ -990,7 +1456,9 @@ function connect() {
     if (ws !== socket) return;
     connected = false;
     ready = false;
+    invalidateHistory();
     if (busy) finish('连接中断');
+    renderHistory();
     update();
     setHint('连接已断开，请点击「新对话」重新连接。', 'error');
   };
@@ -1019,7 +1487,7 @@ function connect() {
 keybox.onclose = () => { secret.value = ''; };
 $('#cancel').onclick = () => keybox.close();
 function storeKey(key) {
-  if (!ready || saving || !current) return;
+  if (!ready || saving || historyLoading || !current) return;
   if (key !== null && !/^[!-~]{1,512}$/.test(key)) {
     keyError.textContent = '请填写不含空格的 API Key。';
     return;
@@ -1045,7 +1513,7 @@ secret.onkeydown = e => {
 
 /* ---------- model / thinking ---------- */
 function changeSetting(e) {
-  if (!ready || busy || saving) return;
+  if (!ready || busy || saving || historyLoading) return;
   ready = false;
   update();
   statusEl.textContent = '切换中';
@@ -1066,7 +1534,7 @@ composer.onsubmit = e => {
     if (sendMsg({ stop: true }) && timingEl) timingEl.textContent = '正在停止…';
     return;
   }
-  if (!ready || saving || !current) return;
+  if (!ready || saving || historyLoading || !current) return;
   const text = input.value.trim() || (photo ? '请根据照片给出养护建议。' : '');
   if (!text) return;
   if (!current.configured && !demo) {
@@ -1081,6 +1549,7 @@ composer.onsubmit = e => {
   confirmIds.clear();
   startTurn(text, image);
   const payload = { text, plantId: selectedPlantId };
+  if (historyEnabled) payload.conversationId = activeConversationId;
   if (image) payload.image = image;
   if (image && cropSel.value) payload.crop = cropSel.value;
   if (!sendMsg(payload)) {
@@ -1088,6 +1557,7 @@ composer.onsubmit = e => {
     finish('连接中断');
     return;
   }
+  if (historyEnabled) drafts.delete(`${scopeKey()}#${activeConversationId || ''}`);
   input.value = '';
   removePhoto();
   autoGrow();
@@ -1177,29 +1647,32 @@ document.addEventListener('keydown', e => {
 });
 const desktopQuery = window.matchMedia('(max-width: 900px)');
 if (desktopQuery.addEventListener) desktopQuery.addEventListener('change', e => { if (!e.matches) closeDrawer(); });
-resetBtn.onclick = () => {
+function resetConnection() {
   if (socket) socket.close();
   threads.clear();
   selectedPlantId = null;
-  toolCards.clear();
-  confirmIds.clear();
-  turn = null;
+  clearThreadView();
   ready = false;
   busy = false;
   saving = false;
   connected = false;
   input.value = '';
   removePhoto();
-  thread.replaceChildren();
-  intro.hidden = false;
+  drafts.clear();
+  invalidateHistory();
+  activeConversationId = null;
+  conversations = [];
   closeDrawer();
   updateContextChip();
   renderPlants();
   resetHint();
   autoGrow();
+  renderHistory();
   update();
   connect();
-};
+}
+resetBtn.onclick = () => newConversation();
+if (historyNewBtn) historyNewBtn.onclick = () => newConversation();
 
 /* ---------- boot ---------- */
 removePhoto();
@@ -1209,5 +1682,6 @@ renderDue();
 updateContextChip();
 resetHint();
 autoGrow();
+renderHistory();
 update();
 connect();

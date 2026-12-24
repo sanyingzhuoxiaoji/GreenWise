@@ -4,11 +4,12 @@ import {readKey,saveKey} from './keys.js';
 import {openMemory} from './memory.js';
 import {runAgent} from './agent.js';
 import {imageFile,imagesDirectory,cleanupOwnedImages,visionReady,visionMeta,demoDirectory} from './vision.js';
-import {calendar,journal,report} from './exports.js';
+import {calendar,journal,report,redact} from './exports.js';
 
 process.chdir(import.meta.dir);
 const testing=process.argv.includes('--evaluate');
 const demo=process.argv.includes('--demo');
+const historyEnabled=!testing;
 const port=demo?7383:testing?7382:7381,host=`127.0.0.1:${port}`;
 // --demo uses a throwaway folder under .cache: records, logs and images never
 // touch .local or the formal service's files.
@@ -28,6 +29,10 @@ function cleanupImages(){
           if(m)keep.add(m[1]);
         }
       }
+    }
+    for(const name of store.history.imageNames()){
+      const clean=typeof name==='string'?name.replace(/^\/images\//,''):'';
+      if(clean)keep.add(clean);
     }
     cleanupOwnedImages(dir,keep);
   }catch{}
@@ -73,54 +78,198 @@ const configured=model=>model.provider==='omp'||(!demo&&!!readKey(model.provider
 const send=(ws,type,fields={})=>{if(ws.readyState===1)ws.send(JSON.stringify({type,...fields}))};
 function library(ws){send(ws,'library',{plants:store.list(),due:store.due(),vision:visionReady(),visionInfo:visionMeta()})}
 function settings(ws){
-  send(ws,'ready',{...(demo?{demo:true}:{}),models:models.map((model,i)=>({
+  send(ws,'ready',{...(demo?{demo:true}:{}),historyEnabled,models:models.map((model,i)=>({
     provider:model.provider,id:model.id,thinking:model.thinking,vision:true,current:i===ws.data.index,
     thinkingLevel:ws.data.levels[i],configured:configured(model)
   }))});
 }
-function confirm(ws,signal,label,args){
+function confirm(ws,signal,label,args,hooks){
   const id=crypto.randomUUID();
   return new Promise(resolve=>{
     const cancel=()=>answer(false);
     function answer(allow){
-      signal.removeEventListener('abort',cancel);ws.data.pending=null;resolve(allow);
+      signal.removeEventListener('abort',cancel);ws.data.pending=null;
+      hooks?.answer?.(id,allow===true);resolve(allow);
     }
     signal.throwIfAborted();signal.addEventListener('abort',cancel,{once:true});
     ws.data.pending={id,answer};send(ws,'confirm',{id,label,args});
+    hooks?.open?.(id,label,args);
   });
+}
+const redactDeep=value=>{
+  if(typeof value==='string')return redact(value);
+  if(Array.isArray(value))return value.map(redactDeep);
+  if(value&&typeof value==='object'){
+    const out={};
+    for(const [key,item] of Object.entries(value))out[key]=redactDeep(item);
+    return out;
+  }
+  return value;
+};
+function redactJsonText(text){
+  if(typeof text!=='string')return redact(String(text??''));
+  try{return JSON.stringify(redactDeep(JSON.parse(text)))}catch{return redact(text)}
+}
+function redactMemory(memory){
+  if(!memory||typeof memory!=='object')return;
+  if(typeof memory.summary==='string')memory.summary=redact(memory.summary);
+  if(!Array.isArray(memory.turns))return;
+  for(const turn of memory.turns){
+    if(!Array.isArray(turn))continue;
+    for(const message of turn){
+      if(!message||typeof message!=='object')continue;
+      if(typeof message.content==='string')message.content=message.role==='tool'?redactJsonText(message.content):redact(message.content);
+      else if(message.content!==undefined)message.content=redactDeep(message.content);
+      if(Array.isArray(message.tool_calls))for(const call of message.tool_calls){
+        if(typeof call?.id==='string')call.id=redact(call.id);
+        if(!call?.function)continue;
+        if(typeof call.function.name==='string')call.function.name=redact(call.function.name);
+        call.function.arguments=redactJsonText(call.function.arguments??'{}');
+      }
+      if(typeof message.tool_call_id==='string')message.tool_call_id=redact(message.tool_call_id);
+      if(typeof message.name==='string')message.name=redact(message.name);
+    }
+  }
+}
+const activeConversations=new Set();
+const plantExists=id=>store.list().some(plant=>plant.id===id);
+const conversationIdOf=value=>{
+  if(typeof value!=='string')return null;
+  const id=value.trim();
+  return id&&id.length<=100&&!/[\u0000-\u001f\u007f]/.test(id)?id:null;
+};
+function historyReply(ws,m){
+  if(!historyEnabled)return send(ws,'error',{text:'当前模式不支持历史对话。'});
+  const provider=models[ws.data.index].provider,requestId=m.requestId;
+  const rawPlant=m.plantId===undefined?null:m.plantId;
+  if(rawPlant!==null&&!Number.isSafeInteger(rawPlant))return send(ws,'error',{text:'历史对话参数不正确。'});
+  const plantId=rawPlant,valid=plantId===null||plantExists(plantId);
+  const conversations=valid?store.history.list(provider,plantId):[];
+  const requested=conversationIdOf(m.conversationId);
+  let conversationId=null,turns=[];
+  if(valid&&requested){
+    const data=store.history.get(provider,plantId,requested);
+    if(data){conversationId=requested;turns=Array.isArray(data.turns)?data.turns:[]}
+  }
+  send(ws,'history',{requestId,plantId,provider,conversationId,conversations,turns});
+}
+function deleteHistoryReply(ws,m){
+  if(!historyEnabled)return send(ws,'error',{text:'当前模式不支持历史对话。'});
+  const provider=models[ws.data.index].provider,requestId=m.requestId;
+  const rawPlant=m.plantId===undefined?null:m.plantId;
+  if(rawPlant!==null&&!Number.isSafeInteger(rawPlant))return send(ws,'error',{text:'历史对话参数不正确。'});
+  const plantId=rawPlant,id=conversationIdOf(m.conversationId),valid=plantId===null||plantExists(plantId);
+  if(id&&valid){
+    const key=`${provider}|${plantId}|${id}`;
+    if(activeConversations.has(key))return send(ws,'error',{text:'该对话正在生成，请稍后重试。'});
+    store.history.remove(provider,plantId,id);
+  }
+  const conversations=valid?store.history.list(provider,plantId):[];
+  send(ws,'history',{requestId,plantId,provider,conversationId:null,conversations,turns:[]});
 }
 async function respond(ws,input,key,plantId){
   const state=ws.data,model=models[state.index];
   const group=demo?'full':testing&&['cnn','plain'].includes(input.group)?input.group:'full';
   const id=[model.provider,plantId,group].join(':');
-  if(!state.histories.has(id))state.histories.set(id,{turns:[],summary:''});
+  const persist=state.historyEnabled&&Object.hasOwn(input,'conversationId');
+  const requestedId=persist?conversationIdOf(input.conversationId):null;
+  const conversationKey=persist&&requestedId?`${model.provider}|${plantId}|${requestedId}`:null;
+  if(conversationKey&&activeConversations.has(conversationKey))
+    return send(ws,'error',{text:'该对话正在生成，请稍后重试。'});
   state.active=new AbortController();
+  if(conversationKey)activeConversations.add(conversationKey);
   const signal=AbortSignal.any([state.active.signal,AbortSignal.timeout(180000)]);
   const start=performance.now();
   const crop=typeof input.crop==='string'?input.crop.trim().toLowerCase():'';
-  const ctx={store,model,plantId,key,group,signal,session:state.session,task:crypto.randomUUID(),
-    crop,level:state.levels[state.index],memory:state.histories.get(id),journal:audit,retries:0,
-    send:(type,fields)=>send(ws,type,fields),library:()=>library(ws),confirm:(label,args)=>confirm(ws,signal,label,args)};
-  let status='completed',error;
+  const events=[],confirmEvents=new Map();
+  const hooks=persist?{
+    open(confirmId,label,args){
+      const event={type:'confirm',id:redact(String(confirmId??'')),label:redact(String(label??'')),args:redactDeep(args??{}),allow:false};
+      events.push(event);confirmEvents.set(confirmId,event);
+    },
+    answer(confirmId,allow){const event=confirmEvents.get(confirmId);if(event)event.allow=allow===true}
+  }:undefined;
+  const capture=(type,fields)=>{
+    if(!persist)return;
+    if(type==='text'){
+      const chunk=String(fields.text??'');
+      const last=events[events.length-1];
+      if(last?.type==='text')last.text+=chunk;
+      else events.push({type:'text',text:chunk});
+    }else if(type==='plan')events.push({type:'plan',text:String(fields.text??'')});
+    else if(type==='calling')events.push({type:'calling',id:redact(String(fields.id??'')),name:redact(String(fields.name??'')),label:redact(String(fields.label??'')),args:redactDeep(fields.args??{})});
+    else if(type==='tool')events.push({type:'tool',id:redact(String(fields.id??'')),result:redactJsonText(fields.result),elapsed:fields.elapsed,isError:fields.isError===true});
+  };
+  let status='completed',error,ctx=null,conversationId=null,memory=null;
   try{
-    await runAgent(ctx,input);signal.throwIfAborted();
+    if(persist){
+      if(requestedId){
+        const loaded=store.history.getMemory(model.provider,plantId,requestedId);
+        if(!loaded){status='failed';error='对话不存在或已删除，请刷新页面后重新选择。'}
+        else{memory=loaded;conversationId=requestedId}
+      }else memory={turns:[],summary:''};
+    }else{
+      if(!state.histories.has(id))state.histories.set(id,{turns:[],summary:''});
+      memory=state.histories.get(id);
+    }
+    if(!error){
+      ctx={store,model,plantId,key,group,signal,session:state.session,task:crypto.randomUUID(),
+        crop,level:state.levels[state.index],memory,journal:audit,retries:0,keepPhoto:persist,
+        send:(type,fields)=>{send(ws,type,fields);capture(type,fields)},library:()=>library(ws),
+        confirm:(label,args)=>confirm(ws,signal,label,args,hooks)};
+      try{
+        await runAgent(ctx,input);signal.throwIfAborted();
+      }catch(e){
+        if(state.active.signal.aborted)status='aborted';
+        else{
+          status='failed';error=signal.aborted?'请求超时，请重试。':e instanceof ChatError?e.message:'无法处理请求，请检查网络、图片或档案后重试。';
+          console.error('处理失败',ctx.task,e.name,e.stack?.split('\n')[1]?.trim());
+        }
+      }
+      if(persist){
+        try{
+          for(const event of events)if(event.type==='text'||event.type==='plan')event.text=redact(event.text);
+          redactMemory(ctx.memory);
+          const turn={
+            text:ctx.text,
+            photo:ctx.photo?.url&&/^\/images\/[\w-]+\.jpe?g$/i.test(ctx.photo.url)?ctx.photo.url:null,
+            crop,events,elapsed:Math.round(performance.now()-start),status
+          };
+          const saved=store.history.append(model.provider,plantId,conversationId,turn,ctx.memory);
+          if(!saved)throw new Error('历史保存未返回会话编号');
+          conversationId=saved;
+          const conversations=store.history.list(model.provider,plantId);
+          send(ws,'historySaved',{plantId,provider:model.provider,conversationId:saved,conversations});
+        }catch(e){
+          status='failed';error='未能保存本轮对话，请检查本地存储后重试。';
+          console.error('历史保存失败',ctx.task,e.name);
+        }
+      }
+    }
   }catch(e){
-    if(state.active.signal.aborted)status='aborted';
-    else{
-      status='failed';error=signal.aborted?'请求超时，请重试。':e instanceof ChatError?e.message:'无法处理请求，请检查网络、图片或档案后重试。';
-      console.error('处理失败',ctx.task,e.name,e.stack?.split('\n')[1]?.trim());
+    if(!error){
+      if(state.active.signal.aborted)status='aborted';
+      else{
+        status='failed';error=e instanceof ChatError?e.message:'无法处理请求，请检查网络、图片或档案后重试。';
+        console.error('处理失败',state.session,e.name,e.stack?.split('\n')[1]?.trim());
+      }
     }
   }finally{
+    if(conversationKey)activeConversations.delete(conversationKey);
     state.active=null;
-    audit.log(ctx,'turn',{group,plantId},error||status,status==='completed',performance.now()-start,ctx.retries);
+    const logCtx=ctx||{session:state.session,task:crypto.randomUUID(),model,level:state.levels[state.index],text:String(input.text??''),retries:0};
+    audit.log(logCtx,'turn',{group,plantId},error||status,status==='completed',performance.now()-start,ctx?.retries??0);
     if(error)send(ws,'error',{text:error});else send(ws,'done',{status});
   }
 }
 function receive(ws,raw){
   const s=ws.data,m=JSON.parse(raw);
+  if(m.type==='history'){historyReply(ws,m);return}
+  if(m.type==='deleteHistory'){deleteHistoryReply(ws,m);return}
   if(s.active){
     if(m.stop)s.active.abort();
     if(m.type==='confirm'&&s.pending&&m.id===s.pending.id)s.pending.answer(m.allow===true);
+    else if(typeof m.text==='string'&&!m.stop)send(ws,'error',{text:'该对话正在生成，请稍后重试。'});
     return;
   }
   const model=models[s.index];
@@ -154,6 +303,8 @@ function receive(ws,raw){
   const plantId=m.plantId??null;
   if(plantId!==null&&(!Number.isSafeInteger(plantId)||!store.list().some(x=>x.id===plantId)))
     return send(ws,'error',{text:'档案不存在，请重新选择。'});
+  if(historyEnabled&&Object.hasOwn(m,'conversationId')&&m.conversationId!==null&&m.conversationId!==''&&!conversationIdOf(m.conversationId))
+    return send(ws,'error',{text:'对话参数不正确，请刷新页面后重试。'});
   const key=demo
     ? 'local'
     : model.provider==='omp'
@@ -167,7 +318,7 @@ Bun.serve({hostname:'127.0.0.1',port,idleTimeout:120,fetch(req,server){
   if(req.headers.get('host')!==host)return new Response(null,{status:403});
   const path=new URL(req.url).pathname;
   if(path==='/chat'&&req.headers.get('origin')===`http://${host}`&&server.upgrade(req,{data:{
-    index:defaultModelIndex,levels:models.map(()=>'auto'),histories:new Map(),session:crypto.randomUUID()
+    index:defaultModelIndex,levels:models.map(()=>'auto'),histories:new Map(),session:crypto.randomUUID(),historyEnabled
   }}))return;
   if(path==='/'||['/app.js','/app.css'].includes(path))return new Response(Bun.file(path==='/'?'index.html':path.slice(1)),{headers});
   if(path==='/logs')return audit.view();

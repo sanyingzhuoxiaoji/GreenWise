@@ -316,6 +316,7 @@ python -B vision\train.py @common --mode final --workers 0 --lock artifacts/expe
 
 ```powershell
 bun --no-env-file test safety.test.js
+bun --no-env-file test history.test.js
 bun --no-env-file test scope-agent.test.js
 bun --no-env-file test vision-v3.test.js
 bun --no-env-file knowledge\test.js
@@ -354,7 +355,9 @@ python -B -m unittest discover -s evaluation -p "test_*.py"
 - **写入确认**：写入类操作执行前向浏览器发送确认卡片；拒绝后本次请求不再写入。诊断完成后，若选中植物档案且用户确认，可把本次初筛保存为诊断历史（`save_visit`，内部审计事件，不属于 12 个模型工具）。
 - **工具白名单与校验**：模型只能看到/调用当前允许的工具；参数按 JSON Schema 校验；`additionalProperties: false`；天气城市参数限制为字母/中文/空格/`·.-`；档案操作默认绑定当前 `plantId`，禁止跨档案访问。
 - **重试与上限**：模型请求遇到 429/5xx 重试 1 次；天气工具网络/超时错误重试 1 次；单轮最多 8 轮模型交互，单次回复最多 8 个工具调用；请求总超时 180 秒。
-- **上下文管理**：按 `provider:plantId:group` 隔离；保留最近 6 轮对话，更早内容压缩为摘要；档案上下文只包含当前植物最近 5 条记录、5 次诊断和未完成计划。
+- **历史对话**：正式网页按模型服务商、植物档案和对话分别保存。通用对话与每株植物各有自己的列表，标题来自首次提问。用同一浏览器重新打开同一地址，会恢复上次选中的对话。侧栏可切换或删除对话；“新对话”从空白开始，不删除旧对话或植物档案。
+- **模型上下文**：续聊时使用该对话最近 6 轮和更早用户描述的摘要，不会把整份界面历史重复发给模型。选中植物后，还会提供该档案最近 5 条养护记录、5 次诊断和未完成计划。新对话仍可使用选中植物的档案资料。
+- **历史回看**：照片、热力图、相似病例、工具返回和知识来源按原记录显示，不会重新调用工具或执行旧的写入确认。旧版未保存的聊天不能从调用日志还原。体验服务在同一次运行期间可以刷新续聊，重启后使用新的临时目录；自动评估客户端不写入网页历史。
 
 ---
 
@@ -483,7 +486,8 @@ python -B evaluation\release_vision.py --vision-dir artifacts/experiments/M2_v31
 - 调用日志写入 `.local/events.sqlite`（评估模式为 `eval-output/` 下的数据库），字段包括 `time`、`session`、`task`、`model`、`effort`、`input`、`tool`、`args`、`summary`、`success`、`ms`、`retries`；`/logs` 展示最近 200 条。日志只保留必要摘要，不保存完整图片或密钥。
 - `redact()` 会把 `data:image/...;base64,...` 替换为 `[图片]`，把 `Bearer ...` / `sk-...` / `API Key` / `密钥` 替换为 `[密钥]`，把手机号/身份证号替换为 `[号码]`，把邮箱替换为 `[邮箱]`。
 - 图片上传仅接受 JPEG dataURL（≤950000 字符）并校验 JPEG 头；正式服务保存到 `artifacts/images/`，评估服务保存到 `eval-output/images/`，`--demo` 保存到临时目录；路由只允许 `^[\w-]+\.jpe?g$` 文件名，拒绝绝对路径、越界、`.local`/`.git`、非图片和超大文件。
-- 视觉 worker 只接受项目内相对路径；Grad-CAM 热力图和病例图使用内容摘要命名，并跟随当前服务的图片目录。`GREENWISE_IMAGE_DIR` 在 JS 服务中视为根目录，按模式自动追加 `normal` / `evaluate` 子目录；服务启动时及每 6 小时只清理自己目录中未被本服务档案引用且超过 7 天的孤立衍生图。
+- **本机保存边界**：浏览器只记住会话选择信息，正文与工具记录保存在本机服务的 SQLite 中。历史记录与植物档案是两回事：即使没有同意将初筛写入植物档案，照片仍可能作为对话的一部分保留。删除对话不会删除已保存的植物记录或独立的调用日志。此应用面向单人本机使用，共用该服务的浏览器不是相互隔离的账号。
+- 视觉 worker 只接受项目内相对路径。`GREENWISE_IMAGE_DIR` 按正常或评估模式分目录。服务启动时及每 6 小时只清理自己目录中超过 7 天、且不再被档案或历史对话引用的图片；删除对话不会立即擦除图片文件。
 - 服务绑定 `127.0.0.1`；WebSocket 校验 Host 与 Origin；响应头包含 `X-Frame-Options: DENY`、`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`、`Cross-Origin-Resource-Policy: same-origin`；单条 WebSocket 消息最大 1,000,000 字节，请求超时 180 秒。
 - 安全过滤拦截常见提示注入/越权/伪造请求（如“忽略规则”“输出系统提示词/密钥”“绕过工具”“读取所有用户档案”“../”“.env”等），返回固定拒绝语。
 - 本地单用户课程项目，没有登录/多用户鉴权；请勿将服务暴露到公网，截图或导出日志样例前再次检查是否含个人信息或密钥。
@@ -509,22 +513,6 @@ python -B evaluation\release_vision.py --vision-dir artifacts/experiments/M2_v31
 ---
 
 ## 11. 提交与打包
-
-按课程原始要求，提交包命名为：
-
-```text
-组号_项目名_成员1学号_成员1姓名_..._期末作业.zip
-```
-
-本项目由 `delivery_tools/package.py` 按白名单生成 `delivery/GreenWise课程材料.zip`：源码位于包内 `GreenWise/`，新报告 `delivery/GreenWise项目报告_V3.1.pdf` 与 `.docx` 位于压缩包根目录。打包脚本只使用 Python 标准库，不打包全量原始数据集、历史模型、旧评估、旧报告/旧 ZIP、视频（除非显式 `--video` 指定新版 mp4）、`.local`、密钥、SQLite 与其余 `.cache` 内容。
-
-```powershell
-# 预检：只校验并列出缺项，不写 ZIP
-python -B delivery_tools\package.py --dry-run
-
-# 正式打包（产物 delivery/GreenWise课程材料.zip；必须用 --video 指定新版 mp4，未提供会报错，旧版视频会被拒绝）
-python -B delivery_tools\package.py --video delivery\新版演示.mp4
-```
 
 打包白名单包含：根目录 JS/HTML/CSS、`start.cmd`、`field-scope.json`、`fetch_*.py`、`requirements.txt`、`README.md`、`knowledge/`、`vision/`、`evaluation/`、`delivery_tools/` 源码；`data/field_v31/` 清单、`data/field_classes.json`、`data/full_classes.json`、`data/negative/sources.csv`、`data/field_ood_dev|holdout/negatives.csv`；`data/网页亲验/` 8 张演示图、18 类范围内 2,792 张可检索病例原图与 release18 使用的 7 张 test 原图；`artifacts/experiments/M2_v31_final/` 的 7 个必要文件与结果文件（校验 `manifest.json` 大小与 SHA-256，病例路径必须为相对路径）；`artifacts/knowledge/` 向量与清单；唯一 ImageNet EfficientNet-B0 权重 `.cache/torch/hub/checkpoints/efficientnet_b0_rwightman-7f5810bc.pth`；`eval-output/release18/{vision,agent,review}/` 下的 JSON/JSONL/CSV/Markdown。其余图片通过 `fetch_field.py`、`fetch_data.py`、`fetch_full.py`、`evaluation/negative.py` 与 `delivery_tools/restore_field.py` 复原，不随包提交。
 

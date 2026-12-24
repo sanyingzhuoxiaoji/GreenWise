@@ -171,7 +171,7 @@ function remember(memory,turn){
 export async function runAgent(ctx,input){
   try{await handle(ctx,input)}
   finally{
-    if(ctx.photo&&!ctx.saved)await unlink(ctx.photo.path).catch(()=>{});
+    if(ctx.photo&&!ctx.saved&&!ctx.keepPhoto)await unlink(ctx.photo.path).catch(()=>{});
   }
 }
 async function handle(ctx,input){

@@ -37,6 +37,19 @@
   </div>
   <div id="vision" class="vision" data-state="unknown"><span class="vision-dot"></span><span id="visionText">视觉状态读取中…</span></div>
   <p id="demoNote" class="demo-note" hidden>体验模式：体验档案与正式版分开，重启后不保留。</p>
+  <section class="lib-section history-section" aria-labelledby="historyTitle">
+    <div class="history-head">
+      <h3 id="historyTitle">对话记录</h3>
+      <button type="button" id="historyNew" class="mini-btn">＋ 新对话</button>
+    </div>
+    <div id="historyList" class="history-list" aria-live="polite">
+      <div class="history-empty">正在读取对话记录…</div>
+    </div>
+    <p class="history-note">
+      <span class="history-note-normal">对话保存在本机，删除对话不删除档案。</span>
+      <span class="history-note-demo">体验模式：对话在服务重启后清空；删除对话不删除档案。</span>
+    </p>
+  </section>
   <div id="plants" class="plants" aria-label="档案列表">
     <div class="empty">正在读取植物档案…</div>
   </div>

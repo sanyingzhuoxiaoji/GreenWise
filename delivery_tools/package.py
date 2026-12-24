@@ -28,7 +28,7 @@ ROOT_SOURCE_FILES = [
     ".gitignore", "README.md", "requirements.txt", "start.cmd", "field-scope.json",
     "index.html", "app.css", "app.js", "server.js", "keys.js", "agent.js", "chat.js",
     "environment.js", "exports.js", "memory.js", "vision.js", "weather.js",
-    "safety.test.js", "scope-agent.test.js", "vision-v3.test.js",
+    "safety.test.js", "scope-agent.test.js", "vision-v3.test.js", "history.test.js",
     "fetch_data.py", "fetch_full.py", "fetch_field.py",
 ]
 SOURCE_DIR_FILES = {
